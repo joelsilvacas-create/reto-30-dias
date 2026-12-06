@@ -1,5 +1,5 @@
 /* Service Worker — caché offline del "app shell". Sube CACHE al publicar cambios. */
-const CACHE = 'reto30-v1';
+const CACHE = 'reto30-v2';
 const ASSETS = [
   './',
   './index.html',

@@ -59,8 +59,9 @@ function defaults() {
     cardio: [],     // [{id, date, type, minutes, zone, kcal}]
     meals: [],      // [{id, date, moment, name, pt, ch, gr}]
     foods: [],      // [{id, name, pt, ch, gr}]
-    weights: [],    // [{id, date, kg}]
+    weights: [],    // [{id, date, kg, fat, muscle, visceral}]  (mediciones corporales)
     checks: {},     // { 'YYYY-MM-DD': { train: bool?, macros: bool? } }  (anulaciones manuales)
+    dayRoutine: {}, // { 'YYYY-MM-DD': routineId | null }  (rutina elegida para cada fecha)
   };
 }
 
@@ -72,6 +73,7 @@ function normalize(raw) {
   if (!Array.isArray(s.settings.moments) || !s.settings.moments.length) s.settings.moments = [...DEFAULT_MOMENTS];
   for (const k of ['routines', 'logs', 'cardio', 'meals', 'foods', 'weights']) if (!Array.isArray(s[k])) s[k] = [];
   if (!s.checks || typeof s.checks !== 'object') s.checks = {};
+  if (!s.dayRoutine || typeof s.dayRoutine !== 'object') s.dayRoutine = {};
   s.routines.forEach((r) => { if (!Array.isArray(r.exercises)) r.exercises = []; });
   return s;
 }
@@ -87,8 +89,8 @@ function save() {
 const ui = {
   tab: 'hoy',
   trainDate: today(),
-  routineId: null,
   editing: false,
+  chartMetric: 'kg',
   open: new Set(),
   nutDate: today(),
   moment: null,
@@ -166,17 +168,63 @@ function dayStatus(date) {
   };
 }
 
-/** Rutina sugerida: la de hoy si ya hay registros; si no, la siguiente a la última entrenada. */
-function suggestedRoutine(date = today()) {
-  const rs = state.routines;
-  if (!rs.length) return null;
-  const withData = state.logs.filter((l) => logHasData(l) && rs.some((r) => r.id === l.routineId));
-  const todays = withData.find((l) => l.date === date);
-  if (todays) return rs.find((r) => r.id === todays.routineId);
-  const past = withData.filter((l) => l.date < date).sort((a, b) => (a.date < b.date ? 1 : -1))[0];
-  if (!past) return rs[0];
-  const idx = rs.findIndex((r) => r.id === past.routineId);
-  return rs[(idx + 1) % rs.length];
+/** Rutina elegida para una fecha. Si nunca se eligió, se deduce de lo registrado ese día. */
+function dayRoutine(date) {
+  const exists = (id) => state.routines.find((r) => r.id === id) || null;
+  if (date in state.dayRoutine) return exists(state.dayRoutine[date]);
+  const l = state.logs.find((x) => x.date === date && logHasData(x) && exists(x.routineId));
+  return l ? exists(l.routineId) : null;
+}
+/** Última fecha (anterior a `date`) en que se registró esta rutina. */
+function lastRoutineDate(routineId, date) {
+  let best = null;
+  for (const l of state.logs) {
+    if (l.routineId === routineId && l.date < date && logHasData(l) && (!best || l.date > best)) best = l.date;
+  }
+  return best;
+}
+const fmtSet = (s) => `${s.kg != null ? fmtN(s.kg, 2) + ' kg' : '—'} × ${s.clean ?? 0}${s.forced ? ` + ${s.forced}F` : ''}`;
+
+/* ============================ Composición corporal ============================ */
+const METRICS = {
+  kg: { label: 'Peso', unit: 'kg', min: 20, max: 400 },
+  fat: { label: '% Grasa', unit: '%', min: 1, max: 80 },
+  muscle: { label: '% Músculo', unit: '%', min: 1, max: 90 },
+  visceral: { label: 'Grasa visceral', unit: '', min: 1, max: 60 },
+};
+const CLASSIFY = {
+  fat: (v) => (v < 12 ? ['Bajo', 'info'] : v < 22 ? ['En Forma', 'ok'] : v < 27 ? ['Alta', 'warn'] : ['Muy Alta', 'bad']),
+  muscle: (v) => (v < 40 ? ['Insuficiente', 'bad'] : v <= 60 ? ['En Forma', 'ok'] : ['Excelente', 'info']),
+  visceral: (v) => (v < 9 ? ['En Forma', 'ok'] : v <= 14 ? ['Alerta', 'warn'] : ['Peligro', 'bad']),
+};
+const THRESHOLDS = { fat: [12, 22, 27], muscle: [40, 60], visceral: [9, 14] };
+const classify = (m, v) => (v == null || !CLASSIFY[m] ? null : CLASSIFY[m](v));
+function pill(m, v) {
+  const c = classify(m, v);
+  return c ? `<span class="pill ${c[1]}">${c[0]}</span>` : '';
+}
+const fmtMetric = (m, v) => (v == null ? '—' : `${fmtN(v)}${METRICS[m].unit ? ' ' + METRICS[m].unit : ''}`);
+/** Tarjetas con el último valor de cada métrica y su clasificación. */
+function bodyStats() {
+  if (!state.weights.length) return '<p class="muted">Sin mediciones. Registra tu peso y los datos de tu balanza.</p>';
+  return `<div class="stat-grid">${Object.keys(METRICS).map((m) => {
+    const l = latestMetric(m);
+    let extra = '';
+    if (m === 'kg' && l) {
+      const first = [...state.weights].filter((w) => w.kg != null).sort((a, b) => (a.date < b.date ? -1 : 1))[0];
+      const d = l.v - first.kg;
+      if (first.date !== l.date) extra = `<div class="small ${d <= 0 ? 'ok' : 'warn'}">${d > 0 ? '+' : ''}${fmtN(d)} kg desde el inicio</div>`;
+    }
+    return `<div class="stat"><span class="muted small">${METRICS[m].label}</span>
+      <b>${l ? fmtMetric(m, l.v) : '—'}</b>${l ? pill(m, l.v) : ''}${extra}
+      ${l ? `<div class="small muted">${esc(fmtShort(l.date))}</div>` : ''}</div>`;
+  }).join('')}</div>`;
+}
+/** Último valor registrado de una métrica: {date, v} */
+function latestMetric(m) {
+  let best = null;
+  for (const w of state.weights) if (w[m] != null && (!best || w.date > best.date)) best = { date: w.date, v: w[m] };
+  return best;
 }
 
 /* ============================ Navegación ============================ */
@@ -250,13 +298,16 @@ function viewHoy() {
     <div class="stat"><span class="muted small">Meta de macros</span><b class="${st.macros ? 'ok' : 'muted'}">${st.macros ? '✅ Cumplida' : '— Pendiente'}</b></div>
   </div></div>`;
 
-  const r = suggestedRoutine(d);
+  const r = dayRoutine(d);
   const done = r ? r.exercises.filter((e) => { const l = findLog(d, e.id); return l && logHasData(l); }).length : 0;
   const cardioToday = state.cardio.filter((c) => c.date === d);
   const train = `<div class="card"><h2>🏋️ Entrenamiento del día</h2>${r
     ? `<div class="row between mb"><div><b>${esc(r.name)}</b><div class="small muted">${done}/${r.exercises.length} ejercicios registrados</div></div></div>
-       <button class="btn primary block" data-action="go-train" data-id="${r.id}">Ir a entrenar</button>`
-    : `<p class="muted">Aún no tienes rutinas. Crea tus días de entrenamiento.</p>
+       <button class="btn primary block" data-action="go-train">Ir a entrenar</button>`
+    : state.routines.length
+      ? `<p class="muted">Aún no eliges rutina para hoy.</p>
+       <button class="btn primary block" data-action="go-pick">📋 Elegir rutina</button>`
+      : `<p class="muted">Aún no tienes rutinas. Crea tu librería de rutinas.</p>
        <button class="btn primary block" data-action="go-edit">Crear rutina</button>`}
     ${cardioToday.length ? `<p class="small muted mt">Cardio hoy: ${cardioToday.map((c) => `${esc(c.type)} ${fmtN(c.minutes, 0)} min`).join(', ')}</p>` : ''}
   </div>`;
@@ -264,14 +315,8 @@ function viewHoy() {
   const nut = `<div class="card"><h2>🍽️ Macros de hoy</h2>${macroBars(d)}
     <button class="btn block" data-action="go-nut">Registrar comida</button></div>`;
 
-  const ws = [...state.weights].sort((a, b) => (a.date < b.date ? -1 : 1));
-  const last = ws[ws.length - 1], first = ws[0];
-  const delta = last && first && last !== first ? last.kg - first.kg : null;
-  const weight = `<div class="card"><h2>⚖️ Peso corporal</h2>
-    <div class="row between"><div>${last ? `<div class="big">${fmtN(last.kg)}<span class="muted" style="font-size:16px"> kg</span></div>
-      <div class="small muted">${esc(fmtDate(last.date))}${delta != null ? ` · <span class="${delta <= 0 ? 'ok' : 'warn'}">${delta > 0 ? '+' : ''}${fmtN(delta)} kg</span> desde el inicio` : ''}</div>`
-      : '<span class="muted">Sin registros</span>'}</div>
-    <button class="btn" data-action="weight-modal">+ Registrar</button></div></div>`;
+  const weight = `<div class="card"><div class="row between mb"><h2 style="margin:0">⚖️ Cuerpo</h2>
+    <button class="btn sm" data-action="weight-modal">+ Medición</button></div>${bodyStats()}</div>`;
 
   return reto + status + train + nut + weight;
 }
@@ -279,27 +324,63 @@ function viewHoy() {
 /* ============================ Vista: Entrenar ============================ */
 function viewEntrenar() {
   const date = ui.trainDate;
-  if (!ui.routineId || !state.routines.some((r) => r.id === ui.routineId)) ui.routineId = suggestedRoutine(date)?.id ?? null;
+  const r = ui.editing ? null : dayRoutine(date);
 
   const header = `<div class="card">
-    <div class="row mb"><label class="f grow" style="margin:0">Fecha de la sesión
-      <input type="date" data-field="trainDate" value="${date}"></label></div>
-    ${state.routines.length ? `<div class="chips">${state.routines.map((r) =>
-      `<button class="chip ${r.id === ui.routineId && !ui.editing ? 'active' : ''}" data-action="pick-routine" data-id="${r.id}">${esc(r.name)}</button>`).join('')}</div>` : ''}
-    <button class="btn sm mt" data-action="edit-toggle">${ui.editing ? '✔ Terminar edición' : '✏️ Editar rutinas'}</button>
+    <label class="f">Fecha de la sesión<input type="date" data-field="trainDate" value="${date}"></label>
+    ${ui.editing ? '' : `<button class="btn primary block" data-action="pick-modal">${r ? '🔄 Cambiar rutina' : '📋 ELEGIR RUTINA'}</button>`}
+    <button class="btn sm block mt" data-action="edit-toggle">${ui.editing ? '✔ Terminar edición' : '📚 Mi librería de rutinas (crear / editar)'}</button>
   </div>`;
 
   let body;
   if (ui.editing) body = viewEditRoutines();
-  else if (!state.routines.length) body = `<div class="card empty">No hay rutinas todavía.<br><br>
-      <button class="btn primary" data-action="go-edit">Crear mi primer día</button></div>`;
+  else if (!state.routines.length) body = `<div class="card empty">Tu librería de rutinas está vacía.<br><br>
+      <button class="btn primary" data-action="go-edit">Crear mi primera rutina</button></div>`;
+  else if (!r) body = `<div class="card empty">No hay rutina elegida para el <b>${esc(fmtDate(date))}</b>.<br>
+      Pulsa «ELEGIR RUTINA» para escoger una de tu librería.</div>`;
   else {
-    const r = state.routines.find((x) => x.id === ui.routineId);
+    const last = lastRoutineDate(r.id, date);
     body = `<div class="card"><h2>${esc(r.name)} <span class="tag">${esc(fmtDate(date))}</span></h2>
+      ${viewPrevSummary(r, date, last)}
       ${r.exercises.length ? r.exercises.map((ex) => viewExercise(date, ex)).join('')
-        : '<p class="empty">Este día no tiene ejercicios. Pulsa «Editar rutinas» para añadirlos.</p>'}</div>`;
+        : '<p class="empty">Esta rutina no tiene ejercicios. Agrégalos en «Mi librería de rutinas».</p>'}</div>`;
   }
   return header + body + viewCardio(date);
+}
+
+/** Resumen de lo que se hizo la última vez con esta rutina (pesos y reps por ejercicio). */
+function viewPrevSummary(r, date, last) {
+  if (!last) return '<p class="small muted">Primera vez con esta rutina: aún no hay registros anteriores.</p>';
+  const rows = r.exercises.map((ex) => {
+    const p = prevLog(date, ex.id);
+    if (!p) return `<li><div class="grow"><b>${esc(ex.name)}</b><div class="small muted">Sin registros anteriores</div></div></li>`;
+    return `<li><div class="grow"><b>${esc(ex.name)}</b> <span class="small muted">${esc(fmtShort(p.date))}</span>
+      <div class="small accent-t">${p.sets.filter(setHasData).map(fmtSet).join(' · ')}</div></div></li>`;
+  }).join('');
+  return `<details class="prev-box" ${ui.prevOpen ? 'open' : ''}><summary>📊 Última vez: <b>${esc(fmtDate(last))}</b> (hace ${diffDays(last, date)} días) — ver pesos y reps</summary>
+    <ul class="list">${rows}</ul>
+    <p class="small muted">Formato: peso × reps limpias + forzadas (F). También verás el dato anterior encima de cada serie.</p></details>`;
+}
+
+function pickRoutineModal(date) {
+  if (!state.routines.length) { ui.editing = true; actions.radd(); return setTab('entrenar'); }
+  const cur = dayRoutine(date);
+  openModal(`<h2>Elegir rutina · ${esc(fmtDate(date))}</h2>
+    <div class="pick-list">${state.routines.map((r) => {
+      const last = lastRoutineDate(r.id, date);
+      return `<label class="pick"><input type="radio" name="rid" value="${r.id}" ${cur?.id === r.id ? 'checked' : ''}>
+        <span class="grow"><b>${esc(r.name)}</b><span class="small muted" style="display:block">${r.exercises.length} ejercicios · ${last ? `última vez ${esc(fmtShort(last))}` : 'nunca realizada'}</span></span></label>`;
+    }).join('')}
+      <label class="pick"><input type="radio" name="rid" value="" ${cur ? '' : 'checked'}><span class="grow muted">Sin rutina / descanso</span></label>
+    </div>${modalButtons('Elegir')}`, (b) => {
+    const id = b.querySelector('[name=rid]:checked')?.value || null;
+    if (cur && cur.id !== id && cur.exercises.some((e) => { const l = findLog(date, e.id); return l && logHasData(l); })
+      && !confirm(`Ya registraste series de «${cur.name}» este día. Esos datos se conservan en el historial, pero dejarás de verlos aquí. ¿Cambiar de rutina?`)) return;
+    state.dayRoutine[date] = id;
+    ui.open.clear();
+    save(); render();
+    if (id) toast(`Rutina para el ${fmtShort(date)}: ${state.routines.find((r) => r.id === id).name}`);
+  });
 }
 
 function viewExercise(date, ex) {
@@ -342,13 +423,13 @@ function viewExercise(date, ex) {
 
 function viewEditRoutines() {
   const rs = state.routines;
-  return `<div class="card"><h2>Rutinas (días / bloques)</h2>
+  return `<div class="card"><h2>📚 Mi librería de rutinas</h2>
     <p class="small muted">Los cambios se guardan automáticamente. Borrar un ejercicio no elimina su historial.</p>
     ${rs.map((r, i) => `<div class="edit-day">
-      <div class="row"><input class="grow" data-field="rname" data-id="${r.id}" value="${esc(r.name)}" aria-label="Nombre del día">
+      <div class="row"><input class="grow" data-field="rname" data-id="${r.id}" value="${esc(r.name)}" aria-label="Nombre de la rutina" placeholder="Ej. Rutina Torso">
         <button class="icon-btn" data-action="rmove" data-id="${r.id}" data-d="-1" ${i === 0 ? 'disabled' : ''} aria-label="Subir">↑</button>
         <button class="icon-btn" data-action="rmove" data-id="${r.id}" data-d="1" ${i === rs.length - 1 ? 'disabled' : ''} aria-label="Bajar">↓</button>
-        <button class="icon-btn danger" data-action="rdel" data-id="${r.id}" aria-label="Eliminar día">🗑</button></div>
+        <button class="icon-btn danger" data-action="rdel" data-id="${r.id}" aria-label="Eliminar rutina">🗑</button></div>
       ${r.exercises.map((e, j) => `<div class="edit-ex">
         <input class="grow" data-field="exname" data-rid="${r.id}" data-id="${e.id}" value="${esc(e.name)}" aria-label="Nombre del ejercicio">
         <button class="icon-btn" data-action="exmove" data-rid="${r.id}" data-id="${e.id}" data-d="-1" ${j === 0 ? 'disabled' : ''} aria-label="Subir">↑</button>
@@ -356,7 +437,7 @@ function viewEditRoutines() {
         <button class="icon-btn danger" data-action="exdel" data-rid="${r.id}" data-id="${e.id}" aria-label="Eliminar ejercicio">✕</button></div>`).join('')}
       <button class="btn sm mt" data-action="exadd" data-rid="${r.id}">+ Ejercicio</button>
     </div>`).join('')}
-    <button class="btn primary block" data-action="radd">+ Añadir día / bloque</button></div>`;
+    <button class="btn primary block" data-action="radd">+ Nueva rutina</button></div>`;
 }
 
 function viewCardio(date) {
@@ -471,20 +552,26 @@ function viewProgreso() {
   </div>`;
 
   const ws = [...state.weights].sort((a, b) => (a.date < b.date ? 1 : -1));
-  const weight = `<div class="card"><h2>⚖️ Peso corporal</h2>
-    <div class="grid2">
-      <label class="f">Fecha<input type="date" id="w-date" value="${t}"></label>
-      <label class="f">Peso (kg)<input id="w-kg" inputmode="decimal" placeholder="Ej. 78,4"></label>
-    </div>
-    <button class="btn primary block" data-action="weight-add">Registrar peso</button>
+  const weight = `<div class="card"><div class="row between mb"><h2 style="margin:0">⚖️ Peso y composición corporal</h2>
+      <button class="btn sm primary" data-action="weight-modal">+ Medición</button></div>
+    ${bodyStats()}
+    <div class="chips mt">${Object.keys(METRICS).map((m) => `<button class="chip ${ui.chartMetric === m ? 'active' : ''}" data-action="chart-metric" data-m="${m}">${METRICS[m].label}</button>`).join('')}</div>
     <div class="chart mt" id="wchart"></div>
-    ${ws.length ? `<ul class="list mt">${ws.map((w, i) => {
-      const prev = ws[i + 1];
-      const d = prev ? w.kg - prev.kg : null;
-      return `<li><div class="grow"><b>${fmtN(w.kg)} kg</b> <span class="small muted">${esc(fmtDate(w.date))}</span>
+    ${ws.length ? `<h3>Historial</h3><ul class="list">${ws.map((w) => {
+      const prevKg = ws.find((x) => x.date < w.date && x.kg != null);
+      const d = w.kg != null && prevKg ? w.kg - prevKg.kg : null;
+      const parts = ['fat', 'muscle', 'visceral'].filter((m) => w[m] != null)
+        .map((m) => `<span class="small">${METRICS[m].label}: <b>${fmtMetric(m, w[m])}</b> ${pill(m, w[m])}</span>`).join('');
+      return `<li><div class="grow"><div><b>${w.kg != null ? fmtN(w.kg) + ' kg' : '—'}</b> <span class="small muted">${esc(fmtDate(w.date))}</span>
         ${d != null ? `<span class="small ${d <= 0 ? 'ok' : 'warn'}"> ${d > 0 ? '+' : ''}${fmtN(d)}</span>` : ''}</div>
+        ${parts ? `<div class="metric-line">${parts}</div>` : ''}</div>
+        <button class="icon-btn" data-action="weight-modal" data-id="${w.id}" aria-label="Editar">✏️</button>
         <button class="icon-btn danger" data-action="weight-del" data-id="${w.id}" aria-label="Eliminar">🗑</button></li>`;
     }).join('')}</ul>` : ''}
+    <details class="mt"><summary class="small muted">Rangos de referencia</summary>
+      <p class="small muted">% Grasa: ≤11 Bajo · 12–21 En Forma · 22–26 Alta · ≥27 Muy Alta<br>
+      % Músculo: &lt;40 Insuficiente · 40–60 En Forma · &gt;60 Excelente<br>
+      Grasa visceral: &lt;9 En Forma · 9–14 Alerta · &gt;14 Peligro</p></details>
   </div>`;
 
   const backup = `<div class="card"><h2>💾 Respaldo y exportación</h2>
@@ -498,7 +585,7 @@ function viewProgreso() {
       <button class="btn" data-action="csv" data-k="entrenamiento">Entrenamiento</button>
       <button class="btn" data-action="csv" data-k="cardio">Cardio</button>
       <button class="btn" data-action="csv" data-k="nutricion">Nutrición</button>
-      <button class="btn" data-action="csv" data-k="peso">Peso</button>
+      <button class="btn" data-action="csv" data-k="peso">Peso y composición</button>
     </div>
     <button class="btn danger block mt" data-action="reset-all">Borrar todos los datos</button>
   </div>`;
@@ -509,15 +596,16 @@ function viewProgreso() {
 function drawWeightChart() {
   const el = $('#wchart');
   if (!el) return;
-  const ws = [...state.weights].sort((a, b) => (a.date < b.date ? -1 : 1));
-  if (ws.length < 1) { el.innerHTML = '<p class="empty small">El gráfico aparecerá al registrar tu peso.</p>'; return; }
+  const m = ui.chartMetric, meta = METRICS[m];
+  const ws = state.weights.filter((w) => w[m] != null).sort((a, b) => (a.date < b.date ? -1 : 1));
+  if (ws.length < 1) { el.innerHTML = `<p class="empty small">Sin datos de ${meta.label.toLowerCase()} todavía.</p>`; return; }
   const sd = state.settings.startDate;
   let x0 = ws[0].date, x1 = ws[ws.length - 1].date;
   if (sd) { if (sd < x0) x0 = sd; const e = addDays(sd, 29); if (e > x1) x1 = e; }
   const span = Math.max(diffDays(x0, x1), 1);
-  const ys = ws.map((w) => w.kg);
+  const ys = ws.map((w) => w[m]);
   let y0 = Math.min(...ys), y1 = Math.max(...ys);
-  const padY = Math.max((y1 - y0) * 0.15, 0.5);
+  const padY = Math.max((y1 - y0) * 0.15, m === 'kg' ? 0.5 : 1);
   y0 = Math.floor((y0 - padY) * 2) / 2; y1 = Math.ceil((y1 + padY) * 2) / 2;
   const W = 340, H = 190, L = 40, R = 10, T = 12, B = 26;
   const X = (d) => L + (diffDays(x0, d) / span) * (W - L - R);
@@ -528,14 +616,18 @@ function drawWeightChart() {
     grid += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="#334155" stroke-width="1"/>
       <text x="${L - 6}" y="${y + 4}" fill="#94A3B8" font-size="10" text-anchor="end">${fmtN(v)}</text>`;
   }
+  // Líneas de referencia de la clasificación
+  const lines = (THRESHOLDS[m] || []).filter((v) => v > y0 && v < y1).map((v) =>
+    `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="#F59E0B" stroke-width="1" stroke-dasharray="4 4" opacity=".7"/>
+     <text x="${W - R}" y="${Y(v) - 3}" fill="#F59E0B" font-size="9" text-anchor="end">${fmtN(v)}</text>`).join('');
   const xt = [x0, addDays(x0, Math.round(span / 2)), x1];
   const xl = xt.map((d) => `<text x="${X(d)}" y="${H - 8}" fill="#94A3B8" font-size="10" text-anchor="middle">${sd && d >= sd ? 'D' + (diffDays(sd, d) + 1) + ' · ' : ''}${fmtShort(d)}</text>`).join('');
-  const path = ws.map((w, i) => `${i ? 'L' : 'M'}${X(w.date).toFixed(1)},${Y(w.kg).toFixed(1)}`).join(' ');
-  const dots = ws.map((w) => `<circle cx="${X(w.date)}" cy="${Y(w.kg)}" r="3.5" fill="#3B82F6" stroke="#0F172A" stroke-width="1.5"><title>${fmtShort(w.date)}: ${fmtN(w.kg)} kg</title></circle>`).join('');
+  const path = ws.map((w, i) => `${i ? 'L' : 'M'}${X(w.date).toFixed(1)},${Y(w[m]).toFixed(1)}`).join(' ');
+  const dots = ws.map((w) => `<circle cx="${X(w.date)}" cy="${Y(w[m])}" r="3.5" fill="#3B82F6" stroke="#0F172A" stroke-width="1.5"><title>${fmtShort(w.date)}: ${fmtMetric(m, w[m])}</title></circle>`).join('');
   const last = ws[ws.length - 1];
-  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Evolución del peso corporal">${grid}${xl}
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Evolución de ${meta.label}">${grid}${lines}${xl}
     <path d="${path}" fill="none" stroke="#3B82F6" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>${dots}
-    <text x="${X(last.date)}" y="${Y(last.kg) - 8}" fill="#E2E8F0" font-size="11" font-weight="700" text-anchor="${X(last.date) > W - 50 ? 'end' : 'middle'}">${fmtN(last.kg)} kg</text></svg>`;
+    <text x="${X(last.date)}" y="${Y(last[m]) - 8}" fill="#E2E8F0" font-size="11" font-weight="700" text-anchor="${X(last.date) > W - 50 ? 'end' : 'middle'}">${fmtMetric(m, last[m])}</text></svg>`;
 }
 
 /* ============================ Modal ============================ */
@@ -543,7 +635,8 @@ function openModal(html, onOk) {
   const dlg = $('#modal'), body = $('#modal-body');
   body.innerHTML = html;
   dlg.returnValue = '';
-  dlg.onclose = () => { if (dlg.returnValue === 'ok' && onOk) onOk(body); };
+  // Se lee el formulario al enviarlo (síncrono), antes de que el diálogo se cierre.
+  body.onsubmit = (e) => { if (e.submitter?.value === 'ok' && onOk) onOk(body); };
   dlg.showModal();
   const f = body.querySelector('input:not([type=checkbox]):not([type=date])');
   if (f) setTimeout(() => f.focus(), 50);
@@ -573,20 +666,34 @@ function foodModal(id) {
   });
 }
 
-function weightModal() {
-  openModal(`<h2>Registrar peso</h2>
-    <div class="grid2"><label class="f">Fecha<input type="date" name="wd" value="${today()}"></label>
-    <label class="f">Peso (kg)<input name="wk" inputmode="decimal" placeholder="Ej. 78,4"></label></div>${modalButtons()}`, (b) => {
-    addWeight(b.querySelector('[name=wd]').value, b.querySelector('[name=wk]').value);
+function weightModal(id) {
+  const w = state.weights.find((x) => x.id === id) || { date: today() };
+  const field = (m, ph) => `<label class="f">${METRICS[m].label}${METRICS[m].unit ? ` (${METRICS[m].unit})` : ''}
+      <input name="${m}" inputmode="decimal" data-cls="${m}" value="${fmtN(w[m])}" placeholder="${ph}">
+      <span class="cls-out">${pill(m, w[m])}</span></label>`;
+  openModal(`<h2>${id ? 'Editar' : 'Nueva'} medición</h2>
+    <label class="f">Fecha<input type="date" name="wd" value="${w.date}"></label>
+    <div class="grid2">${field('kg', 'Ej. 78,4')}${field('fat', 'Ej. 18,5')}${field('muscle', 'Ej. 42')}${field('visceral', 'Ej. 7')}</div>
+    <p class="small muted">Completa solo los datos que tengas (los entrega tu balanza de impedancia).</p>
+    ${modalButtons()}`, (b) => {
+    const date = b.querySelector('[name=wd]').value;
+    if (!date) return toast('Indica la fecha');
+    const vals = {};
+    for (const m of Object.keys(METRICS)) {
+      const v = numOrNull(b.querySelector(`[name=${m}]`).value);
+      if (v != null && (v < METRICS[m].min || v > METRICS[m].max)) return toast(`${METRICS[m].label}: valor fuera de rango`);
+      vals[m] = v;
+    }
+    if (Object.values(vals).every((v) => v == null)) return toast('Ingresa al menos un dato');
+    const other = state.weights.find((x) => x.date === date && x.id !== id);
+    if (id) {
+      if (other) return toast('Ya existe una medición en esa fecha');
+      Object.assign(state.weights.find((x) => x.id === id), { date, ...vals });
+    } else if (other) {
+      for (const m in vals) if (vals[m] != null) other[m] = vals[m];   // completa la medición del mismo día
+    } else state.weights.push({ id: uid(), date, ...vals });
+    save(); render(); toast('Medición guardada');
   });
-}
-
-function addWeight(date, val) {
-  const kg = numOrNull(val);
-  if (!date || kg == null || kg <= 0 || kg > 400) return toast('Peso no válido');
-  const ex = state.weights.find((w) => w.date === date);
-  if (ex) ex.kg = kg; else state.weights.push({ id: uid(), date, kg });
-  save(); render(); toast(`Peso registrado: ${fmtN(kg)} kg`);
 }
 
 function dayModal(date) {
@@ -732,8 +839,10 @@ function exportCsv(kind) {
     rows = [['Fecha', 'Día del reto', 'Momento', 'Alimento', 'Proteínas (g)', 'Carbohidratos (g)', 'Grasas (g)', 'Calorías (kcal)']];
     [...state.meals].sort(by).forEach((m) => rows.push([m.date, challengeDay(m.date), m.moment, m.name, num(m.pt), num(m.ch), num(m.gr), kcalOf(m.pt, m.ch, m.gr)]));
   } else {
-    rows = [['Fecha', 'Día del reto', 'Peso (kg)']];
-    [...state.weights].sort(by).forEach((w) => rows.push([w.date, challengeDay(w.date), w.kg]));
+    rows = [['Fecha', 'Día del reto', 'Peso (kg)', '% Grasa', 'Clasificación grasa', '% Músculo', 'Clasificación músculo', 'Grasa visceral', 'Clasificación visceral']];
+    const cl = (m, v) => classify(m, v)?.[0] ?? '';
+    [...state.weights].sort(by).forEach((w) => rows.push([w.date, challengeDay(w.date), w.kg ?? null,
+      w.fat ?? null, cl('fat', w.fat), w.muscle ?? null, cl('muscle', w.muscle), w.visceral ?? null, cl('visceral', w.visceral)]));
   }
   if (rows.length < 2) return toast('No hay datos para exportar');
   download(`reto30-${kind}-${today()}.csv`, toCsv(rows), 'text/csv;charset=utf-8');
@@ -755,7 +864,7 @@ $('#file-import').addEventListener('change', async (e) => {
     if (!confirm('Importar reemplazará TODOS los datos actuales por los del respaldo. ¿Continuar?')) return;
     delete data.app; delete data.exportedAt;
     state = normalize(data);
-    ui.routineId = null; ui.open.clear(); ui.editing = false;
+    ui.open.clear(); ui.editing = false;
     save(); render(); toast('Respaldo restaurado ✅');
   } catch (err) { alert('No se pudo importar: ' + err.message); }
 });
@@ -765,13 +874,14 @@ const actions = {
   ...timerActions,
   'modal-close': () => $('#modal').close('cancel'),
   'start-today': () => { state.settings.startDate = today(); save(); render(); toast('¡Reto iniciado! Día 1'); },
-  'go-train': (el) => { ui.routineId = el.dataset.id; ui.trainDate = today(); ui.editing = false; setTab('entrenar'); },
+  'go-train': () => { ui.trainDate = today(); ui.editing = false; setTab('entrenar'); },
+  'go-pick': () => { ui.trainDate = today(); ui.editing = false; setTab('entrenar'); pickRoutineModal(ui.trainDate); },
+  'pick-modal': () => pickRoutineModal(ui.trainDate),
   'go-edit': () => { ui.editing = true; if (!state.routines.length) actions.radd(); setTab('entrenar'); },
   'go-nut': () => { ui.nutDate = today(); setTab('nutricion'); },
-  'weight-modal': weightModal,
+  'weight-modal': (el) => weightModal(el.dataset.id),
 
   /* Entrenar */
-  'pick-routine': (el) => { ui.routineId = el.dataset.id; ui.editing = false; render(); },
   'edit-toggle': () => { ui.editing = !ui.editing; render(); },
   'toggle-ex': (el) => {
     const id = el.dataset.id;
@@ -789,8 +899,10 @@ const actions = {
     save(); render();
   },
   radd: () => {
-    const r = { id: uid(), name: `Día ${String.fromCharCode(65 + (state.routines.length % 26))}`, exercises: [] };
-    state.routines.push(r); ui.routineId = r.id; save(); render();
+    const r = { id: uid(), name: `Rutina ${state.routines.length + 1}`, exercises: [] };
+    state.routines.push(r); save(); render();
+    const inp = $(`[data-field="rname"][data-id="${r.id}"]`);
+    if (inp) { inp.focus(); inp.select(); }
   },
   rmove: (el) => { move(state.routines, el.dataset.id, +el.dataset.d); save(); render(); },
   rdel: (el) => {
@@ -856,15 +968,15 @@ const actions = {
 
   /* Progreso */
   'day-modal': (el) => dayModal(el.dataset.date),
-  'weight-add': () => addWeight($('#w-date').value, $('#w-kg').value),
-  'weight-del': (el) => { if (!confirm('¿Eliminar este registro de peso?')) return; state.weights = state.weights.filter((w) => w.id !== el.dataset.id); save(); render(); },
+  'chart-metric': (el) => { ui.chartMetric = el.dataset.m; render(); },
+  'weight-del': (el) => { if (!confirm('¿Eliminar esta medición?')) return; state.weights = state.weights.filter((w) => w.id !== el.dataset.id); save(); render(); },
   'export-json': exportJson,
   'import-json': () => $('#file-import').click(),
   csv: (el) => exportCsv(el.dataset.k),
   'reset-all': () => {
     if (!confirm('Se borrarán TODOS los datos de este dispositivo (rutinas, registros, catálogo y peso). Esta acción no se puede deshacer. ¿Continuar?')) return;
     if (!confirm('¿Seguro? Te recomendamos exportar un respaldo JSON antes.')) return;
-    state = defaults(); ui.routineId = null; ui.open.clear(); save(); setTab('hoy');
+    state = defaults(); ui.open.clear(); save(); setTab('hoy');
   },
 };
 
@@ -891,6 +1003,10 @@ document.addEventListener('input', (e) => {
     const v = (n) => form.querySelector(`[name=${n}]`)?.value;
     const out = form.querySelector('[data-kcal-out]');
     if (out) out.textContent = fmtN(kcalOf(v('pt'), v('ch'), v('gr')), 0);
+  }
+  if (el.dataset.cls) {
+    const out = el.parentElement.querySelector('.cls-out');
+    if (out) out.innerHTML = pill(el.dataset.cls, numOrNull(el.value));
   }
   switch (el.dataset.field) {
     case 'set': {
@@ -931,6 +1047,9 @@ document.addEventListener('change', (e) => {
     case 'rname': case 'exname': if (!el.value.trim()) { el.value = el.dataset.field === 'rname' ? 'Día sin nombre' : 'Ejercicio'; el.dispatchEvent(new Event('input', { bubbles: true })); } break;
   }
 });
+
+// Recuerda si el resumen de la sesión anterior está abierto (el evento toggle no burbujea).
+document.addEventListener('toggle', (e) => { if (e.target.classList?.contains('prev-box')) ui.prevOpen = e.target.open; }, true);
 
 /* ============================ Arranque ============================ */
 timerPaint();
