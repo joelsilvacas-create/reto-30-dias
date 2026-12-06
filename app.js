@@ -1,0 +1,943 @@
+/* Reto 30 Días — PWA 100 % local (localStorage) */
+'use strict';
+
+/* ============================ Utilidades ============================ */
+const KEY = 'reto30_v1';
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = (n) => String(n).padStart(2, '0');
+
+/** Acepta "12,5" y "12.5". Devuelve null si está vacío o no es número. */
+function numOrNull(v) {
+  const s = String(v ?? '').trim().replace(/\s/g, '').replace(',', '.');
+  if (!s) return null;
+  const n = parseFloat(s);
+  return Number.isFinite(n) ? n : null;
+}
+const num = (v) => numOrNull(v) ?? 0;
+/** Muestra números con coma decimal (formato es). */
+function fmtN(n, dec = 1) {
+  if (n == null || !Number.isFinite(n)) return '';
+  const r = Math.round(n * 10 ** dec) / 10 ** dec;
+  return String(r).replace('.', ',');
+}
+const kcalOf = (pt, ch, gr) => num(pt) * 4 + num(ch) * 4 + num(gr) * 9;
+
+const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const today = () => ymd(new Date());
+const parseYmd = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+const addDays = (s, n) => { const d = parseYmd(s); d.setDate(d.getDate() + n); return ymd(d); };
+const diffDays = (a, b) => Math.round((parseYmd(b) - parseYmd(a)) / 864e5);
+const fmtDate = (s, opts = { weekday: 'short', day: 'numeric', month: 'short' }) =>
+  parseYmd(s).toLocaleDateString('es', opts);
+const fmtShort = (s) => { const d = parseYmd(s); return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}`; };
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove('show'), 2200);
+}
+
+/* ============================ Estado ============================ */
+const DEFAULT_MOMENTS = ['Desayuno', 'Almuerzo', 'Pre-entreno', 'Post-entreno', 'Cena', 'Snacks'];
+const CARDIO_TYPES = ['Bicicleta estática', 'Caminata inclinada', 'Elíptica', 'Cinta (trote)', 'Remo', 'Escaladora', 'HIIT'];
+
+function defaults() {
+  return {
+    version: 1,
+    settings: {
+      startDate: null,
+      goals: { kcal: 2000, pt: 150, ch: 200, gr: 60 },
+      moments: [...DEFAULT_MOMENTS],
+    },
+    routines: [],   // [{id, name, exercises:[{id, name}]}]
+    logs: [],       // [{id, date, routineId, routineName, exerciseId, exName, sets:[{kg, clean, forced}], notes}]
+    cardio: [],     // [{id, date, type, minutes, zone, kcal}]
+    meals: [],      // [{id, date, moment, name, pt, ch, gr}]
+    foods: [],      // [{id, name, pt, ch, gr}]
+    weights: [],    // [{id, date, kg}]
+    checks: {},     // { 'YYYY-MM-DD': { train: bool?, macros: bool? } }  (anulaciones manuales)
+  };
+}
+
+function normalize(raw) {
+  const d = defaults();
+  const s = Object.assign(d, raw || {});
+  s.settings = Object.assign(defaults().settings, raw?.settings || {});
+  s.settings.goals = Object.assign(defaults().settings.goals, raw?.settings?.goals || {});
+  if (!Array.isArray(s.settings.moments) || !s.settings.moments.length) s.settings.moments = [...DEFAULT_MOMENTS];
+  for (const k of ['routines', 'logs', 'cardio', 'meals', 'foods', 'weights']) if (!Array.isArray(s[k])) s[k] = [];
+  if (!s.checks || typeof s.checks !== 'object') s.checks = {};
+  s.routines.forEach((r) => { if (!Array.isArray(r.exercises)) r.exercises = []; });
+  return s;
+}
+
+let state;
+try { state = normalize(JSON.parse(localStorage.getItem(KEY))); } catch { state = defaults(); }
+
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(state)); }
+  catch (e) { toast('⚠️ No se pudo guardar: ' + e.message); }
+}
+
+const ui = {
+  tab: 'hoy',
+  trainDate: today(),
+  routineId: null,
+  editing: false,
+  open: new Set(),
+  nutDate: today(),
+  moment: null,
+};
+
+/* ============================ Lógica de dominio ============================ */
+const challengeDay = (date = today()) => state.settings.startDate ? diffDays(state.settings.startDate, date) + 1 : null;
+
+const setHasData = (s) => s && (s.kg != null || s.clean != null || s.forced != null);
+const logHasData = (l) => l.sets.some(setHasData);
+
+function findEx(exId) {
+  for (const r of state.routines) {
+    const ex = r.exercises.find((e) => e.id === exId);
+    if (ex) return { routine: r, ex };
+  }
+  return null;
+}
+const findLog = (date, exId) => state.logs.find((l) => l.date === date && l.exerciseId === exId);
+function prevLog(date, exId) {
+  let best = null;
+  for (const l of state.logs) {
+    if (l.exerciseId === exId && l.date < date && logHasData(l) && (!best || l.date > best.date)) best = l;
+  }
+  return best;
+}
+function defaultSetCount(date, exId) {
+  const p = prevLog(date, exId);
+  return Math.max(p ? p.sets.length : 0, 3);
+}
+function ensureLog(date, exId) {
+  let l = findLog(date, exId);
+  if (!l) {
+    const f = findEx(exId);
+    const n = defaultSetCount(date, exId);
+    l = {
+      id: uid(), date, exerciseId: exId,
+      routineId: f?.routine.id ?? null, routineName: f?.routine.name ?? '', exName: f?.ex.name ?? '',
+      sets: Array.from({ length: n }, () => ({ kg: null, clean: null, forced: null })), notes: '',
+    };
+    state.logs.push(l);
+  }
+  return l;
+}
+/** Elimina registros vacíos (sin series con datos y sin notas). */
+function pruneLogs() {
+  const before = state.logs.length;
+  state.logs = state.logs.filter((l) => logHasData(l) || (l.notes || '').trim());
+  if (state.logs.length !== before) save();
+}
+
+const trainedAuto = (date) =>
+  state.logs.some((l) => l.date === date && logHasData(l)) || state.cardio.some((c) => c.date === date);
+
+function totals(date) {
+  const t = { pt: 0, ch: 0, gr: 0, kcal: 0 };
+  for (const m of state.meals) if (m.date === date) { t.pt += num(m.pt); t.ch += num(m.ch); t.gr += num(m.gr); }
+  t.kcal = kcalOf(t.pt, t.ch, t.gr);
+  return t;
+}
+/** Meta cumplida: kcal entre 90–110 % de la meta y proteína ≥ 90 %. */
+function macrosAuto(date) {
+  const t = totals(date), g = state.settings.goals;
+  if (!t.kcal) return false;
+  const okK = g.kcal ? t.kcal >= g.kcal * 0.9 && t.kcal <= g.kcal * 1.1 : true;
+  const okP = g.pt ? t.pt >= g.pt * 0.9 : true;
+  return okK && okP;
+}
+function dayStatus(date) {
+  const o = state.checks[date] || {};
+  return {
+    train: o.train ?? trainedAuto(date),
+    macros: o.macros ?? macrosAuto(date),
+    manual: o.train != null || o.macros != null,
+  };
+}
+
+/** Rutina sugerida: la de hoy si ya hay registros; si no, la siguiente a la última entrenada. */
+function suggestedRoutine(date = today()) {
+  const rs = state.routines;
+  if (!rs.length) return null;
+  const withData = state.logs.filter((l) => logHasData(l) && rs.some((r) => r.id === l.routineId));
+  const todays = withData.find((l) => l.date === date);
+  if (todays) return rs.find((r) => r.id === todays.routineId);
+  const past = withData.filter((l) => l.date < date).sort((a, b) => (a.date < b.date ? 1 : -1))[0];
+  if (!past) return rs[0];
+  const idx = rs.findIndex((r) => r.id === past.routineId);
+  return rs[(idx + 1) % rs.length];
+}
+
+/* ============================ Navegación ============================ */
+const TITLES = { hoy: 'Hoy', entrenar: 'Entrenar', nutricion: 'Nutrición', progreso: 'Progreso y ajustes' };
+
+function setTab(tab) {
+  pruneLogs();
+  ui.tab = tab;
+  $$('.tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  render();
+  window.scrollTo(0, 0);
+}
+
+function render() {
+  $('#title').textContent = TITLES[ui.tab];
+  const n = challengeDay();
+  $('#badge').textContent = n == null ? '' : n < 1 ? `Inicia en ${1 - n}d` : n > 30 ? '¡30/30!' : `Día ${n}/30`;
+  const showTimer = ui.tab === 'entrenar';
+  $('#timer').classList.toggle('hidden', !showTimer);
+  document.body.classList.toggle('with-timer', showTimer);
+  const v = $('#view');
+  v.innerHTML = { hoy: viewHoy, entrenar: viewEntrenar, nutricion: viewNutricion, progreso: viewProgreso }[ui.tab]();
+  if (ui.tab === 'progreso') drawWeightChart();
+}
+
+/* ============================ Componentes ============================ */
+function macroBar(label, val, goal, unit = 'g') {
+  const pct = goal ? Math.round((val / goal) * 100) : 0;
+  const rest = goal - val;
+  const cls = !goal ? '' : pct > 110 ? 'over' : pct >= 90 ? 'done' : '';
+  const restTxt = !goal ? '' : rest >= 0
+    ? `<span class="muted">Faltan ${fmtN(rest, 0)} ${unit}</span>`
+    : `<span class="warn">Exceso ${fmtN(-rest, 0)} ${unit}</span>`;
+  return `<div class="macro">
+    <div class="row between"><span><b>${label}</b> ${fmtN(val, 0)} / ${fmtN(goal, 0)} ${unit}</span><span>${restTxt} · <b>${pct}%</b></span></div>
+    <div class="bar ${cls}"><i style="width:${Math.min(pct, 100)}%"></i></div>
+  </div>`;
+}
+
+function macroBars(date) {
+  const t = totals(date), g = state.settings.goals;
+  return macroBar('Calorías', t.kcal, num(g.kcal), 'kcal') +
+    macroBar('Proteínas', t.pt, num(g.pt)) +
+    macroBar('Carbohidratos', t.ch, num(g.ch)) +
+    macroBar('Grasas', t.gr, num(g.gr));
+}
+
+/* ============================ Vista: Hoy ============================ */
+function viewHoy() {
+  const d = today();
+  const n = challengeDay(d);
+  let reto;
+  if (n == null) {
+    reto = `<div class="card"><h2>🏁 Configura tu reto</h2>
+      <p class="muted">Define la fecha de inicio para activar el contador de 30 días.</p>
+      <label class="f">Fecha de inicio<input type="date" data-field="startDate" value="${d}"></label>
+      <button class="btn primary block" data-action="start-today">Empezar hoy</button></div>`;
+  } else {
+    const shown = Math.min(Math.max(n, 0), 30);
+    const msg = n < 1 ? `El reto comienza en ${1 - n} día(s)` : n > 30 ? '¡Reto completado! 🎉' : `${30 - n} días restantes`;
+    reto = `<div class="card">
+      <div class="row between"><div><div class="muted small">${esc(fmtDate(d, { weekday: 'long', day: 'numeric', month: 'long' }))}</div>
+      <div class="big">Día ${n < 1 ? 0 : Math.min(n, 30)}<span class="muted" style="font-size:18px">/30</span></div></div>
+      <div class="right small muted">${msg}</div></div>
+      <div class="bar mt"><i style="width:${(shown / 30) * 100}%"></i></div></div>`;
+  }
+
+  const st = dayStatus(d);
+  const status = `<div class="card"><h2>Cumplimiento de hoy</h2><div class="stat-grid">
+    <div class="stat"><span class="muted small">Entrenamiento</span><b class="${st.train ? 'ok' : 'muted'}">${st.train ? '✅ Hecho' : '— Pendiente'}</b></div>
+    <div class="stat"><span class="muted small">Meta de macros</span><b class="${st.macros ? 'ok' : 'muted'}">${st.macros ? '✅ Cumplida' : '— Pendiente'}</b></div>
+  </div></div>`;
+
+  const r = suggestedRoutine(d);
+  const done = r ? r.exercises.filter((e) => { const l = findLog(d, e.id); return l && logHasData(l); }).length : 0;
+  const cardioToday = state.cardio.filter((c) => c.date === d);
+  const train = `<div class="card"><h2>🏋️ Entrenamiento del día</h2>${r
+    ? `<div class="row between mb"><div><b>${esc(r.name)}</b><div class="small muted">${done}/${r.exercises.length} ejercicios registrados</div></div></div>
+       <button class="btn primary block" data-action="go-train" data-id="${r.id}">Ir a entrenar</button>`
+    : `<p class="muted">Aún no tienes rutinas. Crea tus días de entrenamiento.</p>
+       <button class="btn primary block" data-action="go-edit">Crear rutina</button>`}
+    ${cardioToday.length ? `<p class="small muted mt">Cardio hoy: ${cardioToday.map((c) => `${esc(c.type)} ${fmtN(c.minutes, 0)} min`).join(', ')}</p>` : ''}
+  </div>`;
+
+  const nut = `<div class="card"><h2>🍽️ Macros de hoy</h2>${macroBars(d)}
+    <button class="btn block" data-action="go-nut">Registrar comida</button></div>`;
+
+  const ws = [...state.weights].sort((a, b) => (a.date < b.date ? -1 : 1));
+  const last = ws[ws.length - 1], first = ws[0];
+  const delta = last && first && last !== first ? last.kg - first.kg : null;
+  const weight = `<div class="card"><h2>⚖️ Peso corporal</h2>
+    <div class="row between"><div>${last ? `<div class="big">${fmtN(last.kg)}<span class="muted" style="font-size:16px"> kg</span></div>
+      <div class="small muted">${esc(fmtDate(last.date))}${delta != null ? ` · <span class="${delta <= 0 ? 'ok' : 'warn'}">${delta > 0 ? '+' : ''}${fmtN(delta)} kg</span> desde el inicio` : ''}</div>`
+      : '<span class="muted">Sin registros</span>'}</div>
+    <button class="btn" data-action="weight-modal">+ Registrar</button></div></div>`;
+
+  return reto + status + train + nut + weight;
+}
+
+/* ============================ Vista: Entrenar ============================ */
+function viewEntrenar() {
+  const date = ui.trainDate;
+  if (!ui.routineId || !state.routines.some((r) => r.id === ui.routineId)) ui.routineId = suggestedRoutine(date)?.id ?? null;
+
+  const header = `<div class="card">
+    <div class="row mb"><label class="f grow" style="margin:0">Fecha de la sesión
+      <input type="date" data-field="trainDate" value="${date}"></label></div>
+    ${state.routines.length ? `<div class="chips">${state.routines.map((r) =>
+      `<button class="chip ${r.id === ui.routineId && !ui.editing ? 'active' : ''}" data-action="pick-routine" data-id="${r.id}">${esc(r.name)}</button>`).join('')}</div>` : ''}
+    <button class="btn sm mt" data-action="edit-toggle">${ui.editing ? '✔ Terminar edición' : '✏️ Editar rutinas'}</button>
+  </div>`;
+
+  let body;
+  if (ui.editing) body = viewEditRoutines();
+  else if (!state.routines.length) body = `<div class="card empty">No hay rutinas todavía.<br><br>
+      <button class="btn primary" data-action="go-edit">Crear mi primer día</button></div>`;
+  else {
+    const r = state.routines.find((x) => x.id === ui.routineId);
+    body = `<div class="card"><h2>${esc(r.name)} <span class="tag">${esc(fmtDate(date))}</span></h2>
+      ${r.exercises.length ? r.exercises.map((ex) => viewExercise(date, ex)).join('')
+        : '<p class="empty">Este día no tiene ejercicios. Pulsa «Editar rutinas» para añadirlos.</p>'}</div>`;
+  }
+  return header + body + viewCardio(date);
+}
+
+function viewExercise(date, ex) {
+  const open = ui.open.has(ex.id);
+  const log = findLog(date, ex.id);
+  const prev = prevLog(date, ex.id);
+  const done = log && logHasData(log);
+  const n = log ? log.sets.length : defaultSetCount(date, ex.id);
+  const sets = log ? log.sets : Array.from({ length: n }, () => ({}));
+
+  let inner = '';
+  if (open) {
+    const refTxt = (s) => (setHasData(s)
+      ? `Anterior: ${s.kg != null ? fmtN(s.kg, 2) + ' kg' : '—'} · ${s.clean ?? 0} L · ${s.forced ?? 0} F`
+      : '');
+    inner = `<div class="ex-body">
+      <div class="small muted mb">${prev ? `Última sesión: <b>${esc(fmtDate(prev.date))}</b>` : 'Sin sesión anterior registrada'}</div>
+      ${prev && prev.notes ? `<div class="prev-note">📝 ${esc(prev.notes)}</div>` : ''}
+      <div class="set-labels"><span>#</span><span>Peso (kg)</span><span>Limpias 4-2-4</span><span>Forzadas</span></div>
+      ${sets.map((s, i) => `<div class="set">
+        <div class="ref">${esc(refTxt(prev?.sets[i]))}</div>
+        <div class="inputs"><span class="n">${i + 1}</span>
+          <input inputmode="decimal" autocomplete="off" data-field="set" data-ex="${ex.id}" data-i="${i}" data-k="kg" value="${fmtN(s.kg, 2)}" placeholder="kg">
+          <input inputmode="numeric" autocomplete="off" data-field="set" data-ex="${ex.id}" data-i="${i}" data-k="clean" value="${s.clean ?? ''}" placeholder="reps">
+          <input inputmode="numeric" autocomplete="off" data-field="set" data-ex="${ex.id}" data-i="${i}" data-k="forced" value="${s.forced ?? ''}" placeholder="reps">
+        </div></div>`).join('')}
+      <div class="row mb">
+        <button class="btn sm grow" data-action="set-add" data-ex="${ex.id}">+ Serie</button>
+        <button class="btn sm grow" data-action="set-del" data-ex="${ex.id}" ${n <= 1 ? 'disabled' : ''}>− Serie</button>
+      </div>
+      <label class="f">Notas del ejercicio
+        <textarea data-field="exnote" data-ex="${ex.id}" placeholder="Sensaciones, ajustes de máquina, técnica…">${esc(log?.notes || '')}</textarea></label>
+    </div>`;
+  }
+  return `<div class="ex" id="ex-${ex.id}">
+    <button class="ex-head" data-action="toggle-ex" data-id="${ex.id}">
+      <span class="done-dot ${done ? 'on' : ''}"></span><span class="name">${esc(ex.name)}</span>
+      <span class="muted">${open ? '▴' : '▾'}</span></button>${inner}</div>`;
+}
+
+function viewEditRoutines() {
+  const rs = state.routines;
+  return `<div class="card"><h2>Rutinas (días / bloques)</h2>
+    <p class="small muted">Los cambios se guardan automáticamente. Borrar un ejercicio no elimina su historial.</p>
+    ${rs.map((r, i) => `<div class="edit-day">
+      <div class="row"><input class="grow" data-field="rname" data-id="${r.id}" value="${esc(r.name)}" aria-label="Nombre del día">
+        <button class="icon-btn" data-action="rmove" data-id="${r.id}" data-d="-1" ${i === 0 ? 'disabled' : ''} aria-label="Subir">↑</button>
+        <button class="icon-btn" data-action="rmove" data-id="${r.id}" data-d="1" ${i === rs.length - 1 ? 'disabled' : ''} aria-label="Bajar">↓</button>
+        <button class="icon-btn danger" data-action="rdel" data-id="${r.id}" aria-label="Eliminar día">🗑</button></div>
+      ${r.exercises.map((e, j) => `<div class="edit-ex">
+        <input class="grow" data-field="exname" data-rid="${r.id}" data-id="${e.id}" value="${esc(e.name)}" aria-label="Nombre del ejercicio">
+        <button class="icon-btn" data-action="exmove" data-rid="${r.id}" data-id="${e.id}" data-d="-1" ${j === 0 ? 'disabled' : ''} aria-label="Subir">↑</button>
+        <button class="icon-btn" data-action="exmove" data-rid="${r.id}" data-id="${e.id}" data-d="1" ${j === r.exercises.length - 1 ? 'disabled' : ''} aria-label="Bajar">↓</button>
+        <button class="icon-btn danger" data-action="exdel" data-rid="${r.id}" data-id="${e.id}" aria-label="Eliminar ejercicio">✕</button></div>`).join('')}
+      <button class="btn sm mt" data-action="exadd" data-rid="${r.id}">+ Ejercicio</button>
+    </div>`).join('')}
+    <button class="btn primary block" data-action="radd">+ Añadir día / bloque</button></div>`;
+}
+
+function viewCardio(date) {
+  const list = state.cardio.filter((c) => c.date === date);
+  const types = [...new Set([...CARDIO_TYPES, ...state.cardio.map((c) => c.type)])];
+  return `<div class="card"><h2>❤️ Cardio</h2>
+    <label class="f">Tipo de actividad<input id="c-type" list="cardio-types" placeholder="Ej. Bicicleta estática"></label>
+    <datalist id="cardio-types">${types.map((t) => `<option value="${esc(t)}">`).join('')}</datalist>
+    <div class="grid3">
+      <label class="f">Duración (min)<input id="c-min" inputmode="decimal" placeholder="30"></label>
+      <label class="f">Zona<select id="c-zone">${['Z1', 'Z2', 'Z3', 'Z4', 'Z5'].map((z) => `<option ${z === 'Z2' ? 'selected' : ''}>${z}</option>`).join('')}</select></label>
+      <label class="f">kcal estimadas<input id="c-kcal" inputmode="decimal" placeholder="250"></label>
+    </div>
+    <button class="btn primary block" data-action="cardio-add">Añadir cardio</button>
+    ${list.length ? `<ul class="list mt">${list.map((c) => `<li><div class="grow"><b>${esc(c.type)}</b>
+      <div class="small muted">${fmtN(c.minutes, 0)} min · ${esc(c.zone)} · ${fmtN(c.kcal, 0)} kcal</div></div>
+      <button class="icon-btn danger" data-action="cardio-del" data-id="${c.id}" aria-label="Eliminar">🗑</button></li>`).join('')}</ul>` : ''}
+  </div>`;
+}
+
+/* ============================ Vista: Nutrición ============================ */
+function viewNutricion() {
+  const date = ui.nutDate;
+  const moments = state.settings.moments;
+  if (!ui.moment || !moments.includes(ui.moment)) ui.moment = moments[0];
+  const g = state.settings.goals;
+  const meals = state.meals.filter((m) => m.date === date);
+  const groups = [...new Set([...moments, ...meals.map((m) => m.moment)])];
+
+  const head = `<div class="card">
+    <label class="f">Fecha<input type="date" data-field="nutDate" value="${date}"></label>
+    ${macroBars(date)}</div>`;
+
+  const form = `<div class="card" data-kcalform><h2>➕ Registrar</h2>
+    <div class="grid2">
+      <label class="f">Momento<select data-field="moment">${moments.map((m) => `<option ${m === ui.moment ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select></label>
+      <label class="f">Alimento / preparación<input name="name" id="m-name" placeholder="Opcional"></label>
+    </div>
+    <div class="grid3">
+      <label class="f">PT (g)<input name="pt" id="m-pt" inputmode="decimal" placeholder="0"></label>
+      <label class="f">CH (g)<input name="ch" id="m-ch" inputmode="decimal" placeholder="0"></label>
+      <label class="f">GR (g)<input name="gr" id="m-gr" inputmode="decimal" placeholder="0"></label>
+    </div>
+    <div class="row between mb"><span class="muted">Calorías</span><span class="kcal-live"><span data-kcal-out>0</span> kcal</span></div>
+    <label class="row small mb" style="gap:10px"><input type="checkbox" id="m-save" style="width:22px;min-height:22px"> Guardar también en el catálogo</label>
+    <button class="btn primary block" data-action="meal-add">Añadir al registro</button>
+  </div>`;
+
+  const catalog = `<div class="card"><div class="row between"><h2 style="margin:0">⭐ Catálogo frecuente</h2>
+      <button class="btn sm" data-action="food-modal">+ Nuevo</button></div>
+    <p class="small muted">Toca <b>+</b> para añadirlo a «<span id="moment-hint">${esc(ui.moment)}</span>».</p>
+    ${state.foods.length ? `<ul class="list">${state.foods.map((f) => `<li>
+      <button class="icon-btn" style="color:var(--accent);font-size:20px" data-action="food-add" data-id="${f.id}" aria-label="Añadir">+</button>
+      <div class="grow"><b>${esc(f.name)}</b><div class="small muted">PT ${fmtN(num(f.pt))} · CH ${fmtN(num(f.ch))} · GR ${fmtN(num(f.gr))} · ${fmtN(kcalOf(f.pt, f.ch, f.gr), 0)} kcal</div></div>
+      <button class="icon-btn" data-action="food-modal" data-id="${f.id}" aria-label="Editar">✏️</button>
+      <button class="icon-btn danger" data-action="food-del" data-id="${f.id}" aria-label="Eliminar">🗑</button></li>`).join('')}</ul>`
+      : '<p class="empty">Guarda aquí tus alimentos o comidas habituales.</p>'}
+  </div>`;
+
+  const log = `<div class="card"><h2>📋 Registro del día</h2>${meals.length ? groups.map((gname) => {
+    const items = meals.filter((m) => m.moment === gname);
+    if (!items.length) return '';
+    const k = items.reduce((a, m) => a + kcalOf(m.pt, m.ch, m.gr), 0);
+    return `<h3>${esc(gname)} <span class="tag">${fmtN(k, 0)} kcal</span></h3><ul class="list">${items.map((m) => `<li>
+      <div class="grow"><b>${esc(m.name || gname)}</b><div class="small muted">PT ${fmtN(num(m.pt))} · CH ${fmtN(num(m.ch))} · GR ${fmtN(num(m.gr))} · ${fmtN(kcalOf(m.pt, m.ch, m.gr), 0)} kcal</div></div>
+      <button class="icon-btn danger" data-action="meal-del" data-id="${m.id}" aria-label="Eliminar">🗑</button></li>`).join('')}</ul>`;
+  }).join('') : '<p class="empty">Sin comidas registradas este día.</p>'}</div>`;
+
+  const goals = `<details class="card" data-kcalform><summary>🎯 Metas diarias</summary>
+    <div class="grid2">
+      <label class="f">Proteínas (g)<input name="pt" id="g-pt" inputmode="decimal" value="${fmtN(num(g.pt))}"></label>
+      <label class="f">Carbohidratos (g)<input name="ch" id="g-ch" inputmode="decimal" value="${fmtN(num(g.ch))}"></label>
+      <label class="f">Grasas (g)<input name="gr" id="g-gr" inputmode="decimal" value="${fmtN(num(g.gr))}"></label>
+      <label class="f">Calorías (kcal)<input id="g-kcal" inputmode="decimal" value="${fmtN(num(g.kcal), 0)}"></label>
+    </div>
+    <p class="small muted">Según macros: <b><span data-kcal-out>${fmtN(kcalOf(g.pt, g.ch, g.gr), 0)}</span> kcal</b>
+      <button class="btn sm" data-action="goals-frommacros" style="margin-left:6px">Usar este valor</button></p>
+    <label class="f">Momentos del día (separados por coma)<input id="g-moments" value="${esc(moments.join(', '))}"></label>
+    <button class="btn primary block" data-action="goals-save">Guardar metas</button>
+  </details>`;
+
+  return head + form + catalog + log + goals;
+}
+
+/* ============================ Vista: Progreso ============================ */
+function viewProgreso() {
+  const s = state.settings;
+  const t = today();
+  let cal = '';
+  if (s.startDate) {
+    let cells = '';
+    let full = 0;
+    for (let i = 0; i < 30; i++) {
+      const d = addDays(s.startDate, i);
+      const st = dayStatus(d);
+      const fut = d > t;
+      if (!fut && st.train && st.macros) full++;
+      const cls = fut ? 'future' : st.train && st.macros ? 'full' : st.train || st.macros ? 'half' : '';
+      cells += `<button class="${cls} ${d === t ? 'today' : ''}" data-action="day-modal" data-date="${d}" aria-label="Día ${i + 1}">
+        <span class="d">${i + 1}</span><span class="m">${fut ? '' : (st.train ? '🏋️' : '·') + (st.macros ? '🍽️' : '·')}</span>
+        ${st.manual ? '<span class="small muted" style="font-size:9px">manual</span>' : ''}</button>`;
+    }
+    cal = `<div class="card"><div class="row between"><h2 style="margin:0">📅 Calendario del reto</h2><span class="tag">${full} días completos</span></div>
+      <div class="cal mt">${cells}</div>
+      <div class="legend"><span>🏋️ Entreno</span><span>🍽️ Macros</span><span class="ok">■ Completo</span><span class="warn">■ Parcial</span></div>
+      <p class="small muted">Automático: entreno si hay series o cardio registrados; macros si las kcal están entre 90–110 % de la meta y la proteína ≥ 90 %. Toca un día para marcarlo manualmente.</p></div>`;
+  }
+
+  const reto = `<div class="card"><h2>🏁 Reto de 30 días</h2>
+    <label class="f">Fecha de inicio<input type="date" data-field="startDate" value="${s.startDate || ''}"></label>
+    ${s.startDate ? `<p class="small muted">Del ${esc(fmtDate(s.startDate, { day: 'numeric', month: 'long' }))} al ${esc(fmtDate(addDays(s.startDate, 29), { day: 'numeric', month: 'long', year: 'numeric' }))}</p>` : '<p class="small muted">Elige la fecha de inicio para ver el calendario.</p>'}
+  </div>`;
+
+  const ws = [...state.weights].sort((a, b) => (a.date < b.date ? 1 : -1));
+  const weight = `<div class="card"><h2>⚖️ Peso corporal</h2>
+    <div class="grid2">
+      <label class="f">Fecha<input type="date" id="w-date" value="${t}"></label>
+      <label class="f">Peso (kg)<input id="w-kg" inputmode="decimal" placeholder="Ej. 78,4"></label>
+    </div>
+    <button class="btn primary block" data-action="weight-add">Registrar peso</button>
+    <div class="chart mt" id="wchart"></div>
+    ${ws.length ? `<ul class="list mt">${ws.map((w, i) => {
+      const prev = ws[i + 1];
+      const d = prev ? w.kg - prev.kg : null;
+      return `<li><div class="grow"><b>${fmtN(w.kg)} kg</b> <span class="small muted">${esc(fmtDate(w.date))}</span>
+        ${d != null ? `<span class="small ${d <= 0 ? 'ok' : 'warn'}"> ${d > 0 ? '+' : ''}${fmtN(d)}</span>` : ''}</div>
+        <button class="icon-btn danger" data-action="weight-del" data-id="${w.id}" aria-label="Eliminar">🗑</button></li>`;
+    }).join('')}</ul>` : ''}
+  </div>`;
+
+  const backup = `<div class="card"><h2>💾 Respaldo y exportación</h2>
+    <p class="small muted">Todos los datos se guardan solo en este dispositivo. Exporta un respaldo con frecuencia.</p>
+    <div class="grid2">
+      <button class="btn primary" data-action="export-json">Exportar JSON</button>
+      <button class="btn" data-action="import-json">Importar JSON</button>
+    </div>
+    <h3>Exportar CSV (Excel / Sheets)</h3>
+    <div class="grid2">
+      <button class="btn" data-action="csv" data-k="entrenamiento">Entrenamiento</button>
+      <button class="btn" data-action="csv" data-k="cardio">Cardio</button>
+      <button class="btn" data-action="csv" data-k="nutricion">Nutrición</button>
+      <button class="btn" data-action="csv" data-k="peso">Peso</button>
+    </div>
+    <button class="btn danger block mt" data-action="reset-all">Borrar todos los datos</button>
+  </div>`;
+
+  return reto + cal + weight + backup;
+}
+
+function drawWeightChart() {
+  const el = $('#wchart');
+  if (!el) return;
+  const ws = [...state.weights].sort((a, b) => (a.date < b.date ? -1 : 1));
+  if (ws.length < 1) { el.innerHTML = '<p class="empty small">El gráfico aparecerá al registrar tu peso.</p>'; return; }
+  const sd = state.settings.startDate;
+  let x0 = ws[0].date, x1 = ws[ws.length - 1].date;
+  if (sd) { if (sd < x0) x0 = sd; const e = addDays(sd, 29); if (e > x1) x1 = e; }
+  const span = Math.max(diffDays(x0, x1), 1);
+  const ys = ws.map((w) => w.kg);
+  let y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const padY = Math.max((y1 - y0) * 0.15, 0.5);
+  y0 = Math.floor((y0 - padY) * 2) / 2; y1 = Math.ceil((y1 + padY) * 2) / 2;
+  const W = 340, H = 190, L = 40, R = 10, T = 12, B = 26;
+  const X = (d) => L + (diffDays(x0, d) / span) * (W - L - R);
+  const Y = (v) => T + (1 - (v - y0) / (y1 - y0)) * (H - T - B);
+  let grid = '';
+  for (let i = 0; i <= 4; i++) {
+    const v = y0 + ((y1 - y0) * i) / 4, y = Y(v);
+    grid += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="#334155" stroke-width="1"/>
+      <text x="${L - 6}" y="${y + 4}" fill="#94A3B8" font-size="10" text-anchor="end">${fmtN(v)}</text>`;
+  }
+  const xt = [x0, addDays(x0, Math.round(span / 2)), x1];
+  const xl = xt.map((d) => `<text x="${X(d)}" y="${H - 8}" fill="#94A3B8" font-size="10" text-anchor="middle">${sd && d >= sd ? 'D' + (diffDays(sd, d) + 1) + ' · ' : ''}${fmtShort(d)}</text>`).join('');
+  const path = ws.map((w, i) => `${i ? 'L' : 'M'}${X(w.date).toFixed(1)},${Y(w.kg).toFixed(1)}`).join(' ');
+  const dots = ws.map((w) => `<circle cx="${X(w.date)}" cy="${Y(w.kg)}" r="3.5" fill="#3B82F6" stroke="#0F172A" stroke-width="1.5"><title>${fmtShort(w.date)}: ${fmtN(w.kg)} kg</title></circle>`).join('');
+  const last = ws[ws.length - 1];
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Evolución del peso corporal">${grid}${xl}
+    <path d="${path}" fill="none" stroke="#3B82F6" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>${dots}
+    <text x="${X(last.date)}" y="${Y(last.kg) - 8}" fill="#E2E8F0" font-size="11" font-weight="700" text-anchor="${X(last.date) > W - 50 ? 'end' : 'middle'}">${fmtN(last.kg)} kg</text></svg>`;
+}
+
+/* ============================ Modal ============================ */
+function openModal(html, onOk) {
+  const dlg = $('#modal'), body = $('#modal-body');
+  body.innerHTML = html;
+  dlg.returnValue = '';
+  dlg.onclose = () => { if (dlg.returnValue === 'ok' && onOk) onOk(body); };
+  dlg.showModal();
+  const f = body.querySelector('input:not([type=checkbox]):not([type=date])');
+  if (f) setTimeout(() => f.focus(), 50);
+}
+const modalButtons = (ok = 'Guardar') => `<div class="modal-actions">
+  <button type="button" class="btn" data-action="modal-close">Cancelar</button>
+  <button value="ok" class="btn primary">${ok}</button></div>`;
+
+function foodModal(id) {
+  const f = state.foods.find((x) => x.id === id) || { name: '', pt: null, ch: null, gr: null };
+  openModal(`<div data-kcalform><h2>${id ? 'Editar' : 'Nuevo'} alimento</h2>
+    <label class="f">Nombre<input name="fname" value="${esc(f.name)}" placeholder="Ej. Pechuga 150 g + arroz"></label>
+    <div class="grid3">
+      <label class="f">PT (g)<input name="pt" inputmode="decimal" value="${fmtN(f.pt)}"></label>
+      <label class="f">CH (g)<input name="ch" inputmode="decimal" value="${fmtN(f.ch)}"></label>
+      <label class="f">GR (g)<input name="gr" inputmode="decimal" value="${fmtN(f.gr)}"></label>
+    </div>
+    <div class="row between"><span class="muted">Calorías</span><span class="kcal-live"><span data-kcal-out>${fmtN(kcalOf(f.pt, f.ch, f.gr), 0)}</span> kcal</span></div>
+    ${modalButtons()}</div>`, (b) => {
+    const name = b.querySelector('[name=fname]').value.trim();
+    if (!name) return toast('El nombre es obligatorio');
+    const data = { name, pt: numOrNull(b.querySelector('[name=pt]').value) ?? 0, ch: numOrNull(b.querySelector('[name=ch]').value) ?? 0, gr: numOrNull(b.querySelector('[name=gr]').value) ?? 0 };
+    if (id) Object.assign(state.foods.find((x) => x.id === id), data);
+    else state.foods.push({ id: uid(), ...data });
+    state.foods.sort((a, b2) => a.name.localeCompare(b2.name, 'es'));
+    save(); render(); toast('Catálogo actualizado');
+  });
+}
+
+function weightModal() {
+  openModal(`<h2>Registrar peso</h2>
+    <div class="grid2"><label class="f">Fecha<input type="date" name="wd" value="${today()}"></label>
+    <label class="f">Peso (kg)<input name="wk" inputmode="decimal" placeholder="Ej. 78,4"></label></div>${modalButtons()}`, (b) => {
+    addWeight(b.querySelector('[name=wd]').value, b.querySelector('[name=wk]').value);
+  });
+}
+
+function addWeight(date, val) {
+  const kg = numOrNull(val);
+  if (!date || kg == null || kg <= 0 || kg > 400) return toast('Peso no válido');
+  const ex = state.weights.find((w) => w.date === date);
+  if (ex) ex.kg = kg; else state.weights.push({ id: uid(), date, kg });
+  save(); render(); toast(`Peso registrado: ${fmtN(kg)} kg`);
+}
+
+function dayModal(date) {
+  const st = dayStatus(date), o = state.checks[date] || {};
+  const n = challengeDay(date);
+  const sel = (k, auto) => `<select name="${k}">
+    <option value="auto" ${o[k] == null ? 'selected' : ''}>Automático (${auto ? 'sí' : 'no'})</option>
+    <option value="1" ${o[k] === true ? 'selected' : ''}>✅ Cumplido</option>
+    <option value="0" ${o[k] === false ? 'selected' : ''}>❌ No cumplido</option></select>`;
+  const t = totals(date);
+  openModal(`<h2>Día ${n} · ${esc(fmtDate(date))}</h2>
+    <label class="f">Entrenamiento${sel('train', trainedAuto(date))}</label>
+    <label class="f">Meta de macros${sel('macros', macrosAuto(date))}</label>
+    <p class="small muted">Registrado: ${fmtN(t.kcal, 0)} kcal · PT ${fmtN(t.pt, 0)} g</p>
+    ${modalButtons()}`, (b) => {
+    const val = (k) => { const v = b.querySelector(`[name=${k}]`).value; return v === 'auto' ? undefined : v === '1'; };
+    const rec = { train: val('train'), macros: val('macros') };
+    if (rec.train === undefined && rec.macros === undefined) delete state.checks[date];
+    else state.checks[date] = JSON.parse(JSON.stringify(rec));
+    save(); render();
+  });
+  void st;
+}
+
+/* ============================ Temporizador ============================ */
+const timer = { total: 90, remaining: 90, endAt: 0, running: false, iv: null, alarm: false, wake: null };
+let audioCtx = null;
+
+function fmtClock(s) { s = Math.max(0, Math.ceil(s)); return `${pad(Math.floor(s / 60))}:${pad(s % 60)}`; }
+function timerPaint() {
+  $('#timer-display').textContent = fmtClock(timer.remaining);
+  $('#timer').classList.toggle('running', timer.running);
+  $('#timer').classList.toggle('alarm', timer.alarm);
+  $('#timer-start').textContent = timer.alarm ? '■ Detener' : timer.running ? '❚❚ Pausa' : '▶ Iniciar';
+}
+async function wakeLock(on) {
+  try {
+    if (on && 'wakeLock' in navigator && !timer.wake) timer.wake = await navigator.wakeLock.request('screen');
+    if (!on && timer.wake) { await timer.wake.release(); timer.wake = null; }
+  } catch { /* opcional */ }
+}
+function timerStart() {
+  if (!audioCtx) { try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch { /* sin audio */ } }
+  audioCtx?.resume?.();
+  if (timer.remaining <= 0) timer.remaining = timer.total;
+  timer.endAt = Date.now() + timer.remaining * 1000;
+  timer.running = true;
+  clearInterval(timer.iv);
+  timer.iv = setInterval(timerTick, 250);
+  wakeLock(true);
+  timerPaint();
+}
+function timerStop() {
+  if (timer.running) timer.remaining = Math.max(0, Math.ceil((timer.endAt - Date.now()) / 1000));
+  timer.running = false;
+  clearInterval(timer.iv);
+  wakeLock(false);
+  timerPaint();
+}
+function timerTick() {
+  if (!timer.running) return;
+  const rem = (timer.endAt - Date.now()) / 1000;
+  if (rem <= 0) { timer.remaining = 0; timer.running = false; clearInterval(timer.iv); timerAlarm(); }
+  else timer.remaining = Math.ceil(rem);
+  timerPaint();
+}
+function timerAlarm() {
+  timer.alarm = true;
+  wakeLock(false);
+  try { navigator.vibrate?.([500, 200, 500, 200, 800]); } catch { /* no soportado */ }
+  if (audioCtx) {
+    const t0 = audioCtx.currentTime;
+    for (let i = 0; i < 3; i++) {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = 'square'; o.frequency.value = 880;
+      g.gain.setValueAtTime(0.0001, t0 + i * 0.45);
+      g.gain.exponentialRampToValueAtTime(0.35, t0 + i * 0.45 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + i * 0.45 + 0.3);
+      o.connect(g).connect(audioCtx.destination);
+      o.start(t0 + i * 0.45); o.stop(t0 + i * 0.45 + 0.32);
+    }
+  }
+  clearTimeout(timer.alarmT);
+  timer.alarmT = setTimeout(() => { timer.alarm = false; timer.remaining = timer.total; timerPaint(); }, 6000);
+  timerPaint();
+}
+function timerClearAlarm() { clearTimeout(timer.alarmT); timer.alarm = false; timer.remaining = timer.total; timerPaint(); }
+
+const timerActions = {
+  'timer-toggle': () => { if (timer.alarm) timerClearAlarm(); else if (timer.running) timerStop(); else timerStart(); },
+  'timer-set': (el) => { timerClearAlarm(); timerStop(); timer.total = timer.remaining = +el.dataset.v; timerPaint(); },
+  'timer-reset': () => { timerClearAlarm(); timerStop(); timer.remaining = timer.total; timerPaint(); },
+  'timer-adj': (el) => {
+    const d = +el.dataset.v;
+    if (timer.alarm) timerClearAlarm();
+    if (timer.running) {
+      timer.endAt = Math.max(Date.now() + 1000, timer.endAt + d * 1000);
+      timerTick();
+    } else {
+      timer.remaining = Math.max(0, timer.remaining + d);
+      if (timer.remaining > 0) timer.total = timer.remaining;
+      timerPaint();
+    }
+  },
+};
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { timerTick(); if (timer.running) wakeLock(true); } });
+
+/* ============================ Exportar / Importar ============================ */
+function download(name, content, type) {
+  const blob = new Blob([content], { type });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+function csvCell(v) {
+  if (v == null) return '';
+  if (typeof v === 'number') return fmtN(v, 2);
+  const s = String(v);
+  return /[;"\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+const toCsv = (rows) => '﻿' + rows.map((r) => r.map(csvCell).join(';')).join('\r\n');
+
+function exportCsv(kind) {
+  const by = (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+  let rows;
+  if (kind === 'entrenamiento') {
+    rows = [['Fecha', 'Día del reto', 'Día / Rutina', 'Ejercicio', 'Serie', 'Peso (kg)', 'Reps limpias 4-2-4', 'Reps forzadas', 'Notas']];
+    [...state.logs].filter(logHasData).sort(by).forEach((l) => {
+      const f = findEx(l.exerciseId);
+      l.sets.forEach((s, i) => {
+        if (!setHasData(s)) return;
+        rows.push([l.date, challengeDay(l.date), f?.routine.name ?? l.routineName, f?.ex.name ?? l.exName, i + 1, s.kg, s.clean, s.forced, i === 0 ? l.notes : '']);
+      });
+    });
+  } else if (kind === 'cardio') {
+    rows = [['Fecha', 'Día del reto', 'Actividad', 'Duración (min)', 'Zona', 'Calorías (kcal)']];
+    [...state.cardio].sort(by).forEach((c) => rows.push([c.date, challengeDay(c.date), c.type, c.minutes, c.zone, c.kcal]));
+  } else if (kind === 'nutricion') {
+    rows = [['Fecha', 'Día del reto', 'Momento', 'Alimento', 'Proteínas (g)', 'Carbohidratos (g)', 'Grasas (g)', 'Calorías (kcal)']];
+    [...state.meals].sort(by).forEach((m) => rows.push([m.date, challengeDay(m.date), m.moment, m.name, num(m.pt), num(m.ch), num(m.gr), kcalOf(m.pt, m.ch, m.gr)]));
+  } else {
+    rows = [['Fecha', 'Día del reto', 'Peso (kg)']];
+    [...state.weights].sort(by).forEach((w) => rows.push([w.date, challengeDay(w.date), w.kg]));
+  }
+  if (rows.length < 2) return toast('No hay datos para exportar');
+  download(`reto30-${kind}-${today()}.csv`, toCsv(rows), 'text/csv;charset=utf-8');
+}
+
+function exportJson() {
+  const data = { app: 'reto30', exportedAt: new Date().toISOString(), ...state };
+  download(`reto30-respaldo-${today()}.json`, JSON.stringify(data, null, 2), 'application/json');
+  toast('Respaldo exportado');
+}
+
+$('#file-import').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    if (!data || typeof data !== 'object' || !Array.isArray(data.routines) || !data.settings) throw new Error('El archivo no es un respaldo válido de Reto 30');
+    if (!confirm('Importar reemplazará TODOS los datos actuales por los del respaldo. ¿Continuar?')) return;
+    delete data.app; delete data.exportedAt;
+    state = normalize(data);
+    ui.routineId = null; ui.open.clear(); ui.editing = false;
+    save(); render(); toast('Respaldo restaurado ✅');
+  } catch (err) { alert('No se pudo importar: ' + err.message); }
+});
+
+/* ============================ Eventos ============================ */
+const actions = {
+  ...timerActions,
+  'modal-close': () => $('#modal').close('cancel'),
+  'start-today': () => { state.settings.startDate = today(); save(); render(); toast('¡Reto iniciado! Día 1'); },
+  'go-train': (el) => { ui.routineId = el.dataset.id; ui.trainDate = today(); ui.editing = false; setTab('entrenar'); },
+  'go-edit': () => { ui.editing = true; if (!state.routines.length) actions.radd(); setTab('entrenar'); },
+  'go-nut': () => { ui.nutDate = today(); setTab('nutricion'); },
+  'weight-modal': weightModal,
+
+  /* Entrenar */
+  'pick-routine': (el) => { ui.routineId = el.dataset.id; ui.editing = false; render(); },
+  'edit-toggle': () => { ui.editing = !ui.editing; render(); },
+  'toggle-ex': (el) => {
+    const id = el.dataset.id;
+    ui.open.has(id) ? ui.open.delete(id) : ui.open.add(id);
+    pruneLogs(); render();
+    if (ui.open.has(id)) $(`#ex-${CSS.escape(id)}`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  },
+  'set-add': (el) => {
+    const l = ensureLog(ui.trainDate, el.dataset.ex);
+    l.sets.push({ kg: null, clean: null, forced: null }); save(); render();
+  },
+  'set-del': (el) => {
+    const l = ensureLog(ui.trainDate, el.dataset.ex);
+    if (l.sets.length > 1) { const s = l.sets[l.sets.length - 1]; if (setHasData(s) && !confirm('La última serie tiene datos. ¿Quitarla?')) return; l.sets.pop(); }
+    save(); render();
+  },
+  radd: () => {
+    const r = { id: uid(), name: `Día ${String.fromCharCode(65 + (state.routines.length % 26))}`, exercises: [] };
+    state.routines.push(r); ui.routineId = r.id; save(); render();
+  },
+  rmove: (el) => { move(state.routines, el.dataset.id, +el.dataset.d); save(); render(); },
+  rdel: (el) => {
+    const r = state.routines.find((x) => x.id === el.dataset.id);
+    if (!confirm(`¿Eliminar «${r.name}» y sus ejercicios? El historial registrado se conserva.`)) return;
+    state.routines = state.routines.filter((x) => x !== r); save(); render();
+  },
+  exadd: (el) => {
+    const r = state.routines.find((x) => x.id === el.dataset.rid);
+    const e = { id: uid(), name: 'Nuevo ejercicio' };
+    r.exercises.push(e); save(); render();
+    const inp = $(`[data-field="exname"][data-id="${e.id}"]`);
+    if (inp) { inp.focus(); inp.select(); }
+  },
+  exmove: (el) => { move(state.routines.find((x) => x.id === el.dataset.rid).exercises, el.dataset.id, +el.dataset.d); save(); render(); },
+  exdel: (el) => {
+    const r = state.routines.find((x) => x.id === el.dataset.rid);
+    const e = r.exercises.find((x) => x.id === el.dataset.id);
+    if (!confirm(`¿Eliminar «${e.name}»? El historial registrado se conserva.`)) return;
+    r.exercises = r.exercises.filter((x) => x !== e); save(); render();
+  },
+  'cardio-add': () => {
+    const type = $('#c-type').value.trim(), minutes = numOrNull($('#c-min').value), kcal = numOrNull($('#c-kcal').value);
+    if (!type) return toast('Indica el tipo de actividad');
+    if (minutes == null || minutes <= 0) return toast('Indica la duración en minutos');
+    state.cardio.push({ id: uid(), date: ui.trainDate, type, minutes, zone: $('#c-zone').value, kcal: kcal ?? 0 });
+    save(); render(); toast('Cardio registrado');
+  },
+  'cardio-del': (el) => { if (!confirm('¿Eliminar este registro de cardio?')) return; state.cardio = state.cardio.filter((c) => c.id !== el.dataset.id); save(); render(); },
+
+  /* Nutrición */
+  'meal-add': () => {
+    const pt = numOrNull($('#m-pt').value) ?? 0, ch = numOrNull($('#m-ch').value) ?? 0, gr = numOrNull($('#m-gr').value) ?? 0;
+    if (pt < 0 || ch < 0 || gr < 0 || pt + ch + gr === 0) return toast('Ingresa los gramos de al menos un macro');
+    const name = $('#m-name').value.trim();
+    state.meals.push({ id: uid(), date: ui.nutDate, moment: ui.moment, name, pt, ch, gr });
+    if ($('#m-save').checked) {
+      if (!name) toast('Para guardarlo en el catálogo, ponle un nombre');
+      else { state.foods.push({ id: uid(), name, pt, ch, gr }); state.foods.sort((a, b) => a.name.localeCompare(b.name, 'es')); }
+    }
+    save(); render(); toast(`Añadido a ${ui.moment}`);
+  },
+  'meal-del': (el) => { state.meals = state.meals.filter((m) => m.id !== el.dataset.id); save(); render(); toast('Eliminado'); },
+  'food-add': (el) => {
+    const f = state.foods.find((x) => x.id === el.dataset.id);
+    state.meals.push({ id: uid(), date: ui.nutDate, moment: ui.moment, name: f.name, pt: f.pt, ch: f.ch, gr: f.gr });
+    save(); render(); toast(`${f.name} → ${ui.moment}`);
+  },
+  'food-modal': (el) => foodModal(el.dataset.id),
+  'food-del': (el) => {
+    const f = state.foods.find((x) => x.id === el.dataset.id);
+    if (!confirm(`¿Eliminar «${f.name}» del catálogo?`)) return;
+    state.foods = state.foods.filter((x) => x !== f); save(); render();
+  },
+  'goals-frommacros': () => { $('#g-kcal').value = fmtN(kcalOf($('#g-pt').value, $('#g-ch').value, $('#g-gr').value), 0); },
+  'goals-save': () => {
+    const g = state.settings.goals;
+    g.pt = num($('#g-pt').value); g.ch = num($('#g-ch').value); g.gr = num($('#g-gr').value); g.kcal = num($('#g-kcal').value);
+    const ms = $('#g-moments').value.split(',').map((s) => s.trim()).filter(Boolean);
+    if (ms.length) state.settings.moments = [...new Set(ms)];
+    save(); render(); toast('Metas guardadas');
+  },
+
+  /* Progreso */
+  'day-modal': (el) => dayModal(el.dataset.date),
+  'weight-add': () => addWeight($('#w-date').value, $('#w-kg').value),
+  'weight-del': (el) => { if (!confirm('¿Eliminar este registro de peso?')) return; state.weights = state.weights.filter((w) => w.id !== el.dataset.id); save(); render(); },
+  'export-json': exportJson,
+  'import-json': () => $('#file-import').click(),
+  csv: (el) => exportCsv(el.dataset.k),
+  'reset-all': () => {
+    if (!confirm('Se borrarán TODOS los datos de este dispositivo (rutinas, registros, catálogo y peso). Esta acción no se puede deshacer. ¿Continuar?')) return;
+    if (!confirm('¿Seguro? Te recomendamos exportar un respaldo JSON antes.')) return;
+    state = defaults(); ui.routineId = null; ui.open.clear(); save(); setTab('hoy');
+  },
+};
+
+function move(arr, id, d) {
+  const i = arr.findIndex((x) => x.id === id), j = i + d;
+  if (i < 0 || j < 0 || j >= arr.length) return;
+  [arr[i], arr[j]] = [arr[j], arr[i]];
+}
+
+document.addEventListener('click', (e) => {
+  const tab = e.target.closest('.tabbar button');
+  if (tab) return setTab(tab.dataset.tab);
+  const el = e.target.closest('[data-action]');
+  if (!el || el.disabled) return;
+  const fn = actions[el.dataset.action];
+  if (fn) { e.preventDefault(); fn(el); }
+});
+
+/* Campos que se guardan al escribir (sin re-render, para no perder el foco). */
+document.addEventListener('input', (e) => {
+  const el = e.target;
+  const form = el.closest('[data-kcalform]');
+  if (form && ['pt', 'ch', 'gr'].includes(el.name)) {
+    const v = (n) => form.querySelector(`[name=${n}]`)?.value;
+    const out = form.querySelector('[data-kcal-out]');
+    if (out) out.textContent = fmtN(kcalOf(v('pt'), v('ch'), v('gr')), 0);
+  }
+  switch (el.dataset.field) {
+    case 'set': {
+      const l = ensureLog(ui.trainDate, el.dataset.ex);
+      const i = +el.dataset.i;
+      while (l.sets.length <= i) l.sets.push({ kg: null, clean: null, forced: null });
+      let v = numOrNull(el.value);
+      if (v != null && el.dataset.k !== 'kg') v = Math.max(0, Math.round(v));
+      if (v != null && v < 0) v = null;
+      l.sets[i][el.dataset.k] = v;
+      save();
+      el.closest('.ex')?.querySelector('.done-dot')?.classList.toggle('on', logHasData(l));
+      break;
+    }
+    case 'exnote': ensureLog(ui.trainDate, el.dataset.ex).notes = el.value; save(); break;
+    case 'rname': { const r = state.routines.find((x) => x.id === el.dataset.id); if (r) { r.name = el.value; save(); } break; }
+    case 'exname': {
+      const r = state.routines.find((x) => x.id === el.dataset.rid);
+      const ex = r?.exercises.find((x) => x.id === el.dataset.id);
+      if (ex) { ex.name = el.value; save(); }
+      break;
+    }
+  }
+});
+
+document.addEventListener('change', (e) => {
+  const el = e.target;
+  switch (el.dataset.field) {
+    case 'trainDate': if (el.value) { pruneLogs(); ui.trainDate = el.value; ui.open.clear(); render(); } break;
+    case 'nutDate': if (el.value) { ui.nutDate = el.value; render(); } break;
+    case 'startDate': state.settings.startDate = el.value || null; save(); render(); break;
+    case 'moment': {
+      ui.moment = el.value;
+      const hint = $('#moment-hint');
+      if (hint) hint.textContent = ui.moment;
+      break;
+    }
+    case 'rname': case 'exname': if (!el.value.trim()) { el.value = el.dataset.field === 'rname' ? 'Día sin nombre' : 'Ejercicio'; el.dispatchEvent(new Event('input', { bubbles: true })); } break;
+  }
+});
+
+/* ============================ Arranque ============================ */
+timerPaint();
+render();
+
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+}
+// Pide almacenamiento persistente para que el navegador no borre los datos locales.
+navigator.storage?.persist?.().catch(() => {});

@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0F172A">
+  <meta name="description" content="Seguimiento del Reto 30 Días: entrenamiento, cardio, macros y peso. 100 % local.">
+  <title>Reto 30 Días</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1 id="title">Hoy</h1>
+    <span id="badge" class="badge"></span>
+  </header>
+
+  <main id="view" tabindex="-1"></main>
+
+  <!-- Temporizador de descanso (visible en Entrenar) -->
+  <section id="timer" class="timer hidden" aria-label="Temporizador de descanso">
+    <div class="timer-row">
+      <button class="tbtn" data-action="timer-adj" data-v="-15">−15s</button>
+      <button id="timer-display" class="timer-display" data-action="timer-toggle" aria-live="polite">01:30</button>
+      <button class="tbtn" data-action="timer-adj" data-v="15">+15s</button>
+      <button class="tbtn" data-action="timer-reset" aria-label="Reiniciar">↺</button>
+    </div>
+    <div class="timer-row presets">
+      <button class="chip" data-action="timer-set" data-v="60">60s</button>
+      <button class="chip" data-action="timer-set" data-v="90">90s</button>
+      <button class="chip" data-action="timer-set" data-v="120">120s</button>
+      <button class="chip" data-action="timer-set" data-v="180">180s</button>
+      <button id="timer-start" class="chip accent" data-action="timer-toggle">▶ Iniciar</button>
+    </div>
+  </section>
+
+  <nav class="tabbar">
+    <button data-tab="hoy" class="active"><span class="ico">🏠</span>Hoy</button>
+    <button data-tab="entrenar"><span class="ico">🏋️</span>Entrenar</button>
+    <button data-tab="nutricion"><span class="ico">🍽️</span>Nutrición</button>
+    <button data-tab="progreso"><span class="ico">📈</span>Progreso</button>
+  </nav>
+
+  <dialog id="modal"><form method="dialog" id="modal-body"></form></dialog>
+  <div id="toast" class="toast" role="status"></div>
+  <input type="file" id="file-import" accept="application/json,.json" hidden>
+
+  <script src="app.js"></script>
+</body>
+</html>
