@@ -236,3 +236,26 @@ dialog h2 { margin: 0 0 12px; font-size: 18px; }
 .prev-box .list li { padding: 7px 0; }
 
 .tag {font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: var(--bg2); border: 1px solid var(--line); color: var(--muted); }
+
+/* Bloques y súper series */
+.block-h { font-size: 12.5px; font-weight: 800; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 14px 2px 6px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+.block-h:first-of-type { margin-top: 4px; }
+.ss-label { font-size: 12px; color: var(--accent); margin: 2px 2px 6px; font-weight: 600; }
+.ex.ss { border-left: 4px solid var(--accent); }
+.ex.ss-cont { margin-bottom: 4px; border-bottom-left-radius: 4px; }
+.ex.ss-cont + .ex.ss { border-top-left-radius: 4px; }
+.ex-meta { display: block; font-size: 12px; font-weight: 500; color: var(--muted); margin-top: 2px; }
+.ss-tag { color: var(--accent); border-color: var(--accent); font-weight: 700; padding: 0 6px; }
+.advice { font-size: 12px; margin: 0 0 4px 30px; }
+.prev-box .advice { margin-left: 0; margin-top: 2px; }
+.advice.up { color: var(--ok); }
+.advice.down { color: var(--warn); }
+.advice.keep { color: var(--muted); }
+
+/* Editor de librería */
+.edit-ex-wrap { border-top: 1px solid var(--line); padding-top: 6px; margin-top: 6px; }
+.edit-ex-wrap .edit-ex { margin-top: 0; }
+.edit-props { display: grid; grid-template-columns: 1.5fr 1fr .7fr auto; gap: 6px; margin: 0 0 6px 12px; align-items: center; }
+.edit-props input { min-height: 36px; padding: 6px 8px; font-size: 13px; }
+.ss-check { display: flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 700; color: var(--accent); }
+.ss-check input { width: 20px; min-height: 20px; accent-color: var(--accent); }

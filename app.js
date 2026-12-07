@@ -65,6 +65,42 @@ function defaults() {
   };
 }
 
+/* Rutinas predefinidas (Heavy Duty). IDs fijos para conservar el historial entre versiones. */
+const HD = (id, name, list) => ({
+  id, name, preset: true,
+  exercises: list.map(([eid, n, block, reps, ss]) => ({ id: eid, name: n, block, reps, ss: !!ss, sets: 1 })),
+});
+const PRESET_ROUTINES = [
+  HD('hd-pe', 'Heavy Duty Pecho y Espalda', [
+    ['hd-pe-1', 'Pec Deck', 'Bloque 1 · Pecho', '6 a 10', 1],
+    ['hd-pe-2', 'Press Inclinado', 'Bloque 1 · Pecho', '1 a 3', 1],
+    ['hd-pe-3', 'Pullover', 'Bloque 2 · Espalda', '6 a 10', 1],
+    ['hd-pe-4', 'Jalón Polea', 'Bloque 2 · Espalda', '6 a 10', 1],
+    ['hd-pe-5', 'Peso Muerto', 'Bloque 3 · Lumbar', '6 a 10', 0],
+  ]),
+  HD('hd-pa', 'Heavy Duty Piernas y Abdominales', [
+    ['hd-pa-1', 'Extensiones de cuádriceps', 'Bloque 1 · Cuádriceps', '12 a 20', 1],
+    ['hd-pa-2', 'Sentadillas', 'Bloque 1 · Cuádriceps', '12 a 20', 1],
+    ['hd-pa-3', 'Elevaciones de talones', 'Bloque 2 · Gemelos', '12 a 20', 0],
+    ['hd-pa-4', 'Abdominales', 'Bloque 3 · Abdominales', '12 a 20', 0],
+  ]),
+  HD('hd-hb', 'Heavy Duty Hombro y Brazos', [
+    ['hd-hb-1', 'Laterales con mancuerna', 'Bloque 1 · Hombros', '6 a 10', 1],
+    ['hd-hb-2', 'Pájaros', 'Bloque 1 · Hombros', '6 a 10', 1],
+    ['hd-hb-3', 'Curl de bíceps', 'Bloque 2 · Bíceps', '6 a 10', 0],
+    ['hd-hb-4', 'Extensiones de polea', 'Bloque 3 · Tríceps', '6 a 10', 1],
+    ['hd-hb-5', 'Fondos en paralela', 'Bloque 3 · Tríceps', '3 a 5', 1],
+  ]),
+];
+/** Agrega las rutinas predefinidas que falten. Devuelve cuántas agregó. */
+function addPresets(s) {
+  let n = 0;
+  for (const p of PRESET_ROUTINES) {
+    if (!s.routines.some((r) => r.id === p.id)) { s.routines.push(JSON.parse(JSON.stringify(p))); n++; }
+  }
+  return n;
+}
+
 function normalize(raw) {
   const d = defaults();
   const s = Object.assign(d, raw || {});
@@ -75,11 +111,14 @@ function normalize(raw) {
   if (!s.checks || typeof s.checks !== 'object') s.checks = {};
   if (!s.dayRoutine || typeof s.dayRoutine !== 'object') s.dayRoutine = {};
   s.routines.forEach((r) => { if (!Array.isArray(r.exercises)) r.exercises = []; });
+  // Solo una vez: si luego el usuario las borra, no se vuelven a agregar solas.
+  if (!s.presetsSeeded) { addPresets(s); s.presetsSeeded = 1; }
   return s;
 }
 
 let state;
-try { state = normalize(JSON.parse(localStorage.getItem(KEY))); } catch { state = defaults(); }
+try { state = normalize(JSON.parse(localStorage.getItem(KEY))); } catch { state = normalize(null); }
+save();
 
 function save() {
   try { localStorage.setItem(KEY, JSON.stringify(state)); }
@@ -119,7 +158,23 @@ function prevLog(date, exId) {
 }
 function defaultSetCount(date, exId) {
   const p = prevLog(date, exId);
-  return Math.max(p ? p.sets.length : 0, 3);
+  const base = findEx(exId)?.ex.sets || 3;
+  let pn = p ? p.sets.length : 0;
+  while (pn > 0 && !setHasData(p.sets[pn - 1])) pn--;
+  return Math.max(base, pn);
+}
+/** "6 a 10" → [6, 10] */
+function parseRange(txt) {
+  const m = String(txt || '').match(/(\d+)\s*(?:a|-|–|al)\s*(\d+)/i);
+  return m ? [+m[1], +m[2]] : null;
+}
+/** Sugerencia de sobrecarga según las reps limpias de la vez anterior y el rango objetivo. */
+function rangeAdvice(ex, s) {
+  const rg = parseRange(ex.reps);
+  if (!rg || !s || s.clean == null) return null;
+  if (s.clean >= rg[1]) return ['up', `⬆️ La vez anterior llegaste a ${s.clean} reps (tope ${rg[1]}): sube el peso`];
+  if (s.clean < rg[0]) return ['down', `⬇️ La vez anterior hiciste ${s.clean} reps (mínimo ${rg[0]}): mantén o baja el peso`];
+  return ['keep', `✅ En rango (${s.clean} de ${rg[0]}–${rg[1]}): mantén el peso e intenta sumar 1 rep`];
 }
 function ensureLog(date, exId) {
   let l = findLog(date, exId);
@@ -342,7 +397,7 @@ function viewEntrenar() {
     const last = lastRoutineDate(r.id, date);
     body = `<div class="card"><h2>${esc(r.name)} <span class="tag">${esc(fmtDate(date))}</span></h2>
       ${viewPrevSummary(r, date, last)}
-      ${r.exercises.length ? r.exercises.map((ex) => viewExercise(date, ex)).join('')
+      ${r.exercises.length ? viewExerciseList(date, r)
         : '<p class="empty">Esta rutina no tiene ejercicios. Agrégalos en «Mi librería de rutinas».</p>'}</div>`;
   }
   return header + body + viewCardio(date);
@@ -354,8 +409,10 @@ function viewPrevSummary(r, date, last) {
   const rows = r.exercises.map((ex) => {
     const p = prevLog(date, ex.id);
     if (!p) return `<li><div class="grow"><b>${esc(ex.name)}</b><div class="small muted">Sin registros anteriores</div></div></li>`;
-    return `<li><div class="grow"><b>${esc(ex.name)}</b> <span class="small muted">${esc(fmtShort(p.date))}</span>
-      <div class="small accent-t">${p.sets.filter(setHasData).map(fmtSet).join(' · ')}</div></div></li>`;
+    const a = rangeAdvice(ex, p.sets.find(setHasData));
+    return `<li><div class="grow"><b>${esc(ex.name)}</b> <span class="small muted">${esc(fmtShort(p.date))}${ex.reps ? ` · obj. ${esc(ex.reps)}` : ''}</span>
+      <div class="small accent-t">${p.sets.filter(setHasData).map(fmtSet).join(' · ')}</div>
+      ${a ? `<div class="advice ${a[0]}">${esc(a[1])}</div>` : ''}</div></li>`;
   }).join('');
   return `<details class="prev-box" ${ui.prevOpen ? 'open' : ''}><summary>📊 Última vez: <b>${esc(fmtDate(last))}</b> (hace ${diffDays(last, date)} días) — ver pesos y reps</summary>
     <ul class="list">${rows}</ul>
@@ -383,7 +440,22 @@ function pickRoutineModal(date) {
   });
 }
 
-function viewExercise(date, ex) {
+/** Lista de ejercicios con encabezados de bloque y súper series agrupadas. */
+function viewExerciseList(date, r) {
+  let html = '', lastBlock = null;
+  const ex = r.exercises;
+  ex.forEach((e, i) => {
+    if (e.block && e.block !== lastBlock) html += `<div class="block-h">${esc(e.block)}</div>`;
+    lastBlock = e.block || null;
+    const linked = (o) => o && o.ss && (o.block || '') === (e.block || '');
+    const ssPrev = e.ss && linked(ex[i - 1]), ssNext = e.ss && linked(ex[i + 1]);
+    if (e.ss && !ssPrev && ssNext) html += '<div class="ss-label">🔗 Súper serie: sin descanso entre estos ejercicios</div>';
+    html += viewExercise(date, e, e.ss && (ssPrev || ssNext) ? `ss ${ssNext ? 'ss-cont' : ''}` : '');
+  });
+  return html;
+}
+
+function viewExercise(date, ex, extraCls = '') {
   const open = ui.open.has(ex.id);
   const log = findLog(date, ex.id);
   const prev = prevLog(date, ex.id);
@@ -402,6 +474,7 @@ function viewExercise(date, ex) {
       <div class="set-labels"><span>#</span><span>Peso (kg)</span><span>Limpias 4-2-4</span><span>Forzadas</span></div>
       ${sets.map((s, i) => `<div class="set">
         <div class="ref">${esc(refTxt(prev?.sets[i]))}</div>
+        ${(() => { const a = rangeAdvice(ex, prev?.sets[i]); return a ? `<div class="advice ${a[0]}">${esc(a[1])}</div>` : ''; })()}
         <div class="inputs"><span class="n">${i + 1}</span>
           <input inputmode="decimal" autocomplete="off" data-field="set" data-ex="${ex.id}" data-i="${i}" data-k="kg" value="${fmtN(s.kg, 2)}" placeholder="kg">
           <input inputmode="numeric" autocomplete="off" data-field="set" data-ex="${ex.id}" data-i="${i}" data-k="clean" value="${s.clean ?? ''}" placeholder="reps">
@@ -415,9 +488,10 @@ function viewExercise(date, ex) {
         <textarea data-field="exnote" data-ex="${ex.id}" placeholder="Sensaciones, ajustes de máquina, técnica…">${esc(log?.notes || '')}</textarea></label>
     </div>`;
   }
-  return `<div class="ex" id="ex-${ex.id}">
+  const meta = [ex.reps ? `${esc(ex.reps)} reps` : '', ex.ss ? '<span class="tag ss-tag">SS</span>' : ''].filter(Boolean).join(' ');
+  return `<div class="ex ${extraCls}" id="ex-${ex.id}">
     <button class="ex-head" data-action="toggle-ex" data-id="${ex.id}">
-      <span class="done-dot ${done ? 'on' : ''}"></span><span class="name">${esc(ex.name)}</span>
+      <span class="done-dot ${done ? 'on' : ''}"></span><span class="name">${esc(ex.name)}${meta ? `<span class="ex-meta">${meta}</span>` : ''}</span>
       <span class="muted">${open ? '▴' : '▾'}</span></button>${inner}</div>`;
 }
 
@@ -430,14 +504,22 @@ function viewEditRoutines() {
         <button class="icon-btn" data-action="rmove" data-id="${r.id}" data-d="-1" ${i === 0 ? 'disabled' : ''} aria-label="Subir">↑</button>
         <button class="icon-btn" data-action="rmove" data-id="${r.id}" data-d="1" ${i === rs.length - 1 ? 'disabled' : ''} aria-label="Bajar">↓</button>
         <button class="icon-btn danger" data-action="rdel" data-id="${r.id}" aria-label="Eliminar rutina">🗑</button></div>
-      ${r.exercises.map((e, j) => `<div class="edit-ex">
+      ${r.exercises.map((e, j) => `<div class="edit-ex-wrap"><div class="edit-ex">
         <input class="grow" data-field="exname" data-rid="${r.id}" data-id="${e.id}" value="${esc(e.name)}" aria-label="Nombre del ejercicio">
         <button class="icon-btn" data-action="exmove" data-rid="${r.id}" data-id="${e.id}" data-d="-1" ${j === 0 ? 'disabled' : ''} aria-label="Subir">↑</button>
         <button class="icon-btn" data-action="exmove" data-rid="${r.id}" data-id="${e.id}" data-d="1" ${j === r.exercises.length - 1 ? 'disabled' : ''} aria-label="Bajar">↓</button>
-        <button class="icon-btn danger" data-action="exdel" data-rid="${r.id}" data-id="${e.id}" aria-label="Eliminar ejercicio">✕</button></div>`).join('')}
+        <button class="icon-btn danger" data-action="exdel" data-rid="${r.id}" data-id="${e.id}" aria-label="Eliminar ejercicio">✕</button></div>
+        <div class="edit-props">
+          <input data-field="exprop" data-prop="block" data-rid="${r.id}" data-id="${e.id}" value="${esc(e.block || '')}" placeholder="Bloque (opcional)" aria-label="Bloque">
+          <input data-field="exprop" data-prop="reps" data-rid="${r.id}" data-id="${e.id}" value="${esc(e.reps || '')}" placeholder="Reps: 6 a 10" aria-label="Rango de repeticiones">
+          <input data-field="exprop" data-prop="sets" data-rid="${r.id}" data-id="${e.id}" value="${e.sets ?? ''}" inputmode="numeric" placeholder="Series" aria-label="Series por defecto">
+          <label class="ss-check"><input type="checkbox" data-field="exprop" data-prop="ss" data-rid="${r.id}" data-id="${e.id}" ${e.ss ? 'checked' : ''}> SS</label>
+        </div></div>`).join('')}
       <button class="btn sm mt" data-action="exadd" data-rid="${r.id}">+ Ejercicio</button>
     </div>`).join('')}
-    <button class="btn primary block" data-action="radd">+ Nueva rutina</button></div>`;
+    <button class="btn primary block" data-action="radd">+ Nueva rutina</button>
+    ${PRESET_ROUTINES.some((p) => !rs.some((r) => r.id === p.id)) ? '<button class="btn block mt" data-action="presets-restore">↺ Restaurar rutinas Heavy Duty</button>' : ''}
+    <p class="small muted mt">Bloque, rango de reps, series por defecto y SS (súper serie) son opcionales.</p></div>`;
 }
 
 function viewCardio(date) {
@@ -824,12 +906,12 @@ function exportCsv(kind) {
   const by = (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
   let rows;
   if (kind === 'entrenamiento') {
-    rows = [['Fecha', 'Día del reto', 'Día / Rutina', 'Ejercicio', 'Serie', 'Peso (kg)', 'Reps limpias 4-2-4', 'Reps forzadas', 'Notas']];
+    rows = [['Fecha', 'Día del reto', 'Rutina', 'Bloque', 'Ejercicio', 'Rango reps', 'Serie', 'Peso (kg)', 'Reps limpias 4-2-4', 'Reps forzadas', 'Notas']];
     [...state.logs].filter(logHasData).sort(by).forEach((l) => {
       const f = findEx(l.exerciseId);
       l.sets.forEach((s, i) => {
         if (!setHasData(s)) return;
-        rows.push([l.date, challengeDay(l.date), f?.routine.name ?? l.routineName, f?.ex.name ?? l.exName, i + 1, s.kg, s.clean, s.forced, i === 0 ? l.notes : '']);
+        rows.push([l.date, challengeDay(l.date), f?.routine.name ?? l.routineName, f?.ex.block ?? '', f?.ex.name ?? l.exName, f?.ex.reps ?? '', i + 1, s.kg, s.clean, s.forced, i === 0 ? l.notes : '']);
       });
     });
   } else if (kind === 'cardio') {
@@ -924,6 +1006,7 @@ const actions = {
     if (!confirm(`¿Eliminar «${e.name}»? El historial registrado se conserva.`)) return;
     r.exercises = r.exercises.filter((x) => x !== e); save(); render();
   },
+  'presets-restore': () => { const n = addPresets(state); save(); render(); toast(`${n} rutina(s) Heavy Duty restaurada(s)`); },
   'cardio-add': () => {
     const type = $('#c-type').value.trim(), minutes = numOrNull($('#c-min').value), kcal = numOrNull($('#c-kcal').value);
     if (!type) return toast('Indica el tipo de actividad');
@@ -976,7 +1059,7 @@ const actions = {
   'reset-all': () => {
     if (!confirm('Se borrarán TODOS los datos de este dispositivo (rutinas, registros, catálogo y peso). Esta acción no se puede deshacer. ¿Continuar?')) return;
     if (!confirm('¿Seguro? Te recomendamos exportar un respaldo JSON antes.')) return;
-    state = defaults(); ui.open.clear(); save(); setTab('hoy');
+    state = normalize(null); ui.open.clear(); save(); setTab('hoy');
   },
 };
 
@@ -1023,6 +1106,16 @@ document.addEventListener('input', (e) => {
     }
     case 'exnote': ensureLog(ui.trainDate, el.dataset.ex).notes = el.value; save(); break;
     case 'rname': { const r = state.routines.find((x) => x.id === el.dataset.id); if (r) { r.name = el.value; save(); } break; }
+    case 'exprop': {
+      const ex = state.routines.find((x) => x.id === el.dataset.rid)?.exercises.find((x) => x.id === el.dataset.id);
+      if (!ex) break;
+      const k = el.dataset.prop;
+      if (k === 'ss') ex.ss = el.checked;
+      else if (k === 'sets') { const v = numOrNull(el.value); ex.sets = v && v >= 1 ? Math.min(Math.round(v), 10) : undefined; }
+      else ex[k] = el.value.trim() || undefined;
+      save();
+      break;
+    }
     case 'exname': {
       const r = state.routines.find((x) => x.id === el.dataset.rid);
       const ex = r?.exercises.find((x) => x.id === el.dataset.id);
