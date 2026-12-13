@@ -601,7 +601,7 @@ function viewNutricion() {
     <button class="btn primary block" data-action="goals-save">Guardar metas</button>
   </details>`;
 
-  return head + form + goals + log + catalog;
+  return head + form + log + catalog + goals;
 }
 
 /* ============================ Vista: Progreso ============================ */
