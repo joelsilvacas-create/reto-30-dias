@@ -76,26 +76,6 @@ const HD = (id, name, list) => ({
   }),
 });
 const PRESET_ROUTINES = [
-  HD('hd-pe', 'Heavy Duty Pecho y Espalda', [
-    ['hd-pe-1', 'Pec Deck', 'Bloque 1 · Pecho', '6 a 10', 1],
-    ['hd-pe-2', 'Press Inclinado', 'Bloque 1 · Pecho', '1 a 3', 1],
-    ['hd-pe-3', 'Pullover', 'Bloque 2 · Espalda', '6 a 10', 1],
-    ['hd-pe-4', 'Jalón Polea', 'Bloque 2 · Espalda', '6 a 10', 1],
-    ['hd-pe-5', 'Peso Muerto', 'Bloque 3 · Lumbar', '6 a 10', 0],
-  ]),
-  HD('hd-pa', 'Heavy Duty Piernas y Abdominales', [
-    ['hd-pa-1', 'Extensiones de cuádriceps', 'Bloque 1 · Cuádriceps', '12 a 20', 1],
-    ['hd-pa-2', 'Sentadillas', 'Bloque 1 · Cuádriceps', '12 a 20', 1],
-    ['hd-pa-3', 'Elevaciones de talones', 'Bloque 2 · Gemelos', '12 a 20', 0],
-    ['hd-pa-4', 'Abdominales', 'Bloque 3 · Abdominales', '12 a 20', 0],
-  ]),
-  HD('hd-hb', 'Heavy Duty Hombro y Brazos', [
-    ['hd-hb-1', 'Laterales con mancuerna', 'Bloque 1 · Hombros', '6 a 10', 1],
-    ['hd-hb-2', 'Pájaros', 'Bloque 1 · Hombros', '6 a 10', 1],
-    ['hd-hb-3', 'Curl de bíceps', 'Bloque 2 · Bíceps', '6 a 10', 0],
-    ['hd-hb-4', 'Extensiones de polea', 'Bloque 3 · Tríceps', '6 a 10', 1],
-    ['hd-hb-5', 'Fondos en paralela', 'Bloque 3 · Tríceps', '3 a 5', 1],
-  ]),
   // Versión Sana (definitiva)
   HD('hds-pe', 'Heavy Duty Pecho y Espalda (Sana)', [
     ['hds-pe-1', 'Pec Deck', 'Pecho', '6 a 10', 'A', '4-2-4'],
@@ -120,6 +100,17 @@ const PRESET_ROUTINES = [
     ['hds-hb-5', 'Press francés en banca o Fondos en paralela', 'Tríceps', '6 a 10', 'B', '4-2-4'],
   ]),
 ];
+/* Equivalencias con las rutinas Heavy Duty anteriores (ya eliminadas): permiten ver
+   en las rutinas Sana lo que se hizo la última vez con el mismo ejercicio. No se modifica ningún registro. */
+const ALIASES = {
+  'hds-pe': ['hd-pe'], 'hds-pa': ['hd-pa'], 'hds-hb': ['hd-hb'],
+  'hds-pe-1': ['hd-pe-1'], 'hds-pe-2': ['hd-pe-2'], 'hds-pe-3': ['hd-pe-3'], 'hds-pe-4': ['hd-pe-4'],
+  'hds-pa-1': ['hd-pa-1'], 'hds-pa-2': ['hd-pa-2'], 'hds-pa-5': ['hd-pa-3'], 'hds-pa-6': ['hd-pa-4'],
+  'hds-hb-1': ['hd-hb-1'], 'hds-hb-2': ['hd-hb-2'], 'hds-hb-3': ['hd-hb-3'], 'hds-hb-4': ['hd-hb-4'], 'hds-hb-5': ['hd-hb-5'],
+};
+const idsOf = (id) => [id, ...(ALIASES[id] || [])];
+/** Id actual que reemplaza a un id antiguo (o el mismo id). */
+const currentId = (id) => Object.keys(ALIASES).find((k) => ALIASES[k].includes(id)) || id;
 const DEFAULT_CAD = '4-2-4';
 const cadOf = (ex) => ex?.cad || DEFAULT_CAD;
 /** Agrega las rutinas predefinidas que falten. Devuelve cuántas agregó. */
@@ -148,6 +139,14 @@ function normalize(raw) {
   if (fresh.length) s.routines = [...fresh.map((p) => JSON.parse(JSON.stringify(p))), ...s.routines];
   PRESET_ROUTINES.forEach((p) => { if (!s.seededPresets.includes(p.id)) s.seededPresets.push(p.id); });
   s.presetsSeeded = 1;
+  if (!Array.isArray(s.archivedRoutines)) s.archivedRoutines = [];
+  // Una sola vez: dejar solo las rutinas Sana. Las demás se archivan (ocultas, recuperables desde el respaldo JSON).
+  if (!s.onlySana) {
+    const isSana = (r) => String(r.id).startsWith('hds-');
+    s.archivedRoutines.push(...s.routines.filter((r) => !isSana(r)));
+    s.routines = s.routines.filter(isSana);
+    s.onlySana = 1;
+  }
   return s;
 }
 
@@ -183,11 +182,12 @@ function findEx(exId) {
   }
   return null;
 }
-const findLog = (date, exId) => state.logs.find((l) => l.date === date && l.exerciseId === exId);
+const findLog = (date, exId) => { const ids = idsOf(exId); return state.logs.find((l) => l.date === date && ids.includes(l.exerciseId)); };
 function prevLog(date, exId) {
   let best = null;
+  const ids = idsOf(exId);
   for (const l of state.logs) {
-    if (l.exerciseId === exId && l.date < date && logHasData(l) && (!best || l.date > best.date)) best = l;
+    if (ids.includes(l.exerciseId) && l.date < date && logHasData(l) && (!best || l.date > best.date)) best = l;
   }
   return best;
 }
@@ -266,7 +266,7 @@ function dayStatus(date) {
 
 /** Rutina elegida para una fecha. Si nunca se eligió, se deduce de lo registrado ese día. */
 function dayRoutine(date) {
-  const exists = (id) => state.routines.find((r) => r.id === id) || null;
+  const exists = (id) => state.routines.find((r) => r.id === currentId(id)) || null;
   if (date in state.dayRoutine) return exists(state.dayRoutine[date]);
   const l = state.logs.find((x) => x.date === date && logHasData(x) && exists(x.routineId));
   return l ? exists(l.routineId) : null;
@@ -274,8 +274,9 @@ function dayRoutine(date) {
 /** Última fecha (anterior a `date`) en que se registró esta rutina. */
 function lastRoutineDate(routineId, date) {
   let best = null;
+  const ids = idsOf(routineId);
   for (const l of state.logs) {
-    if (l.routineId === routineId && l.date < date && logHasData(l) && (!best || l.date > best)) best = l.date;
+    if (ids.includes(l.routineId) && l.date < date && logHasData(l) && (!best || l.date > best)) best = l.date;
   }
   return best;
 }
@@ -568,7 +569,7 @@ function viewEditRoutines() {
       <button class="btn sm mt" data-action="exadd" data-rid="${r.id}">+ Ejercicio</button>
     </div>`).join('')}
     <button class="btn primary block" data-action="radd">+ Nueva rutina</button>
-    ${PRESET_ROUTINES.some((p) => !rs.some((r) => r.id === p.id)) ? '<button class="btn block mt" data-action="presets-restore">↺ Restaurar rutinas Heavy Duty</button>' : ''}
+    ${PRESET_ROUTINES.some((p) => !rs.some((r) => r.id === p.id)) ? '<button class="btn block mt" data-action="presets-restore">↺ Restaurar rutinas Heavy Duty (Sana)</button>' : ''}
     <p class="small muted mt">Bloque, rango de reps (ej. «6 a 10»), cadencia (por defecto 4-2-4), series y SS (súper serie) son opcionales.</p></div>`;
 }
 
