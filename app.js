@@ -1149,7 +1149,23 @@ timerPaint();
 render();
 
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' })
+      .then((reg) => {
+        // Busca actualizaciones cada vez que la app vuelve a primer plano.
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+      })
+      .catch(() => {});
+  });
+  // Cuando se instala una versión nueva, recarga una vez para mostrarla (los datos no se tocan).
+  if (navigator.serviceWorker.controller) {
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (reloaded || document.querySelector('#modal')?.open) return;
+      reloaded = true;
+      location.reload();
+    });
+  }
 }
 // Pide almacenamiento persistente para que el navegador no borre los datos locales.
 navigator.storage?.persist?.().catch(() => {});
