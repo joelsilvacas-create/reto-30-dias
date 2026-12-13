@@ -68,7 +68,12 @@ function defaults() {
 /* Rutinas predefinidas (Heavy Duty). IDs fijos para conservar el historial entre versiones. */
 const HD = (id, name, list) => ({
   id, name, preset: true,
-  exercises: list.map(([eid, n, block, reps, ss]) => ({ id: eid, name: n, block, reps, ss: !!ss, sets: 1 })),
+  exercises: list.map(([eid, n, block, reps, ss, cad]) => {
+    const e = { id: eid, name: n, block, reps, ss: !!ss, sets: 1 };
+    if (typeof ss === 'string') e.ssg = ss;   // grupo de súper serie (puede abarcar 2 bloques)
+    if (cad) e.cad = cad;
+    return e;
+  }),
 });
 const PRESET_ROUTINES = [
   HD('hd-pe', 'Heavy Duty Pecho y Espalda', [
@@ -91,7 +96,32 @@ const PRESET_ROUTINES = [
     ['hd-hb-4', 'Extensiones de polea', 'Bloque 3 · Tríceps', '6 a 10', 1],
     ['hd-hb-5', 'Fondos en paralela', 'Bloque 3 · Tríceps', '3 a 5', 1],
   ]),
+  // Versión Sana (definitiva)
+  HD('hds-pe', 'Heavy Duty Pecho y Espalda (Sana)', [
+    ['hds-pe-1', 'Pec Deck', 'Pecho', '6 a 10', 'A', '4-2-4'],
+    ['hds-pe-2', 'Press Inclinado', 'Pecho', '6 a 10', 'A', '1-1-3'],
+    ['hds-pe-3', 'Pullover', 'Dorsal', '6 a 10', 'B', '4-2-4'],
+    ['hds-pe-4', 'Jalón Polea Supino', 'Dorsal', '6 a 10', 'B', '1-1-3'],
+    ['hds-pe-5', 'Remo con barra o mancuerna apoyado en banca', 'Espalda Media', '6 a 10', 0, '1-1-3'],
+  ]),
+  HD('hds-pa', 'Heavy Duty Piernas y Abdominales (Sana)', [
+    ['hds-pa-1', 'Extensiones de cuádriceps', 'Cuádriceps', '8 a 15', 'A', '4-2-4'],
+    ['hds-pa-2', 'Sentadillas con barra', 'Cuádriceps', '8 a 15', 'A', '1-1-3'],
+    ['hds-pa-3', 'Curl femoral tumbado en banca', 'Isquiotibiales', '8 a 12', 0, '4-2-4'],
+    ['hds-pa-4', 'Peso muerto rumano', 'Isquiotibiales', '8 a 12', 0, '1-1-3'],
+    ['hds-pa-5', 'Elevaciones de talones de pie', 'Gemelos', '10 a 15', 0, '4-2-4'],
+    ['hds-pa-6', 'Crunch abdominal', 'Abdominales', '12 a 15', 0, '4-2-4'],
+  ]),
+  HD('hds-hb', 'Heavy Duty Hombros y Brazos (Sana)', [
+    ['hds-hb-1', 'Laterales con mancuerna', 'Deltoides Medio', '8 a 12', 'A', '4-2-4'],
+    ['hds-hb-2', 'Pájaros con mancuerna', 'Deltoides Posterior', '8 a 12', 'A', '4-2-4'],
+    ['hds-hb-3', 'Curl de bíceps con barra Z o mancuernas', 'Bíceps', '6 a 10', 0, '4-2-4'],
+    ['hds-hb-4', 'Extensiones de tríceps en polea alta', 'Tríceps', '6 a 10', 'B', '4-2-4'],
+    ['hds-hb-5', 'Press francés en banca o Fondos en paralela', 'Tríceps', '6 a 10', 'B', '4-2-4'],
+  ]),
 ];
+const DEFAULT_CAD = '4-2-4';
+const cadOf = (ex) => ex?.cad || DEFAULT_CAD;
 /** Agrega las rutinas predefinidas que falten. Devuelve cuántas agregó. */
 function addPresets(s) {
   let n = 0;
@@ -111,8 +141,13 @@ function normalize(raw) {
   if (!s.checks || typeof s.checks !== 'object') s.checks = {};
   if (!s.dayRoutine || typeof s.dayRoutine !== 'object') s.dayRoutine = {};
   s.routines.forEach((r) => { if (!Array.isArray(r.exercises)) r.exercises = []; });
-  // Solo una vez: si luego el usuario las borra, no se vuelven a agregar solas.
-  if (!s.presetsSeeded) { addPresets(s); s.presetsSeeded = 1; }
+  // Cada rutina predefinida se agrega UNA sola vez (si el usuario la borra, no vuelve sola).
+  // Nunca se modifican rutinas ni registros existentes.
+  if (!Array.isArray(s.seededPresets)) s.seededPresets = s.presetsSeeded ? ['hd-pe', 'hd-pa', 'hd-hb'] : [];
+  const fresh = PRESET_ROUTINES.filter((p) => !s.seededPresets.includes(p.id) && !s.routines.some((r) => r.id === p.id));
+  if (fresh.length) s.routines = [...fresh.map((p) => JSON.parse(JSON.stringify(p))), ...s.routines];
+  PRESET_ROUTINES.forEach((p) => { if (!s.seededPresets.includes(p.id)) s.seededPresets.push(p.id); });
+  s.presetsSeeded = 1;
   return s;
 }
 
@@ -168,14 +203,20 @@ function parseRange(txt) {
   const m = String(txt || '').match(/(\d+)\s*(?:a|-|–|al)\s*(\d+)/i);
   return m ? [+m[1], +m[2]] : null;
 }
-/** Sugerencia de sobrecarga según las reps limpias de la vez anterior y el rango objetivo. */
+/** Aviso al abrir la sesión: compara las reps limpias de la vez anterior con el rango objetivo. */
 function rangeAdvice(ex, s) {
   const rg = parseRange(ex.reps);
   if (!rg || !s || s.clean == null) return null;
-  if (s.clean >= rg[1]) return ['up', `⬆️ La vez anterior llegaste a ${s.clean} reps (tope ${rg[1]}): sube el peso`];
+  if (s.clean > rg[1]) return ['up', `🔥 Superaste el tope anterior (${s.kg != null ? fmtN(s.kg, 2) : '—'} kg x ${s.clean} reps) → Subir peso hoy`];
   if (s.clean < rg[0]) return ['down', `⬇️ La vez anterior hiciste ${s.clean} reps (mínimo ${rg[0]}): mantén o baja el peso`];
-  return ['keep', `✅ En rango (${s.clean} de ${rg[0]}–${rg[1]}): mantén el peso e intenta sumar 1 rep`];
+  return ['keep', `✅ En rango (${s.clean} de ${rg[0]}–${rg[1]}): mantén el peso e intenta sumar reps`];
 }
+/** Aviso en vivo al registrar: reps limpias por encima del tope del rango. */
+function liveBadge(ex, clean) {
+  const rg = parseRange(ex?.reps);
+  return rg && clean != null && clean > rg[1] ? '<span class="live-up">⬆️ ¡Superaste el rango! Subir peso la próxima sesión</span>' : '';
+}
+const fmtRange = (ex) => { const rg = parseRange(ex.reps); return rg ? `${rg[0]}–${rg[1]}` : ex.reps || ''; };
 function ensureLog(date, exId) {
   let l = findLog(date, exId);
   if (!l) {
@@ -444,11 +485,18 @@ function pickRoutineModal(date) {
 function viewExerciseList(date, r) {
   let html = '', lastBlock = null;
   const ex = r.exercises;
+  // Dos ejercicios SS seguidos van juntos si comparten grupo (ssg) o, sin grupo, el mismo bloque.
+  const same = (a, b) => a && b && a.ss && b.ss && (a.ssg || b.ssg ? a.ssg === b.ssg : (a.block || '') === (b.block || ''));
   ex.forEach((e, i) => {
-    if (e.block && e.block !== lastBlock) html += `<div class="block-h">${esc(e.block)}</div>`;
-    lastBlock = e.block || null;
-    const linked = (o) => o && o.ss && (o.block || '') === (e.block || '');
-    const ssPrev = e.ss && linked(ex[i - 1]), ssNext = e.ss && linked(ex[i + 1]);
+    const ssPrev = same(ex[i - 1], e), ssNext = same(e, ex[i + 1]);
+    if (!ssPrev) {
+      // Encabezado: si la súper serie abarca varios bloques, se muestran juntos ("Deltoides Medio + Deltoides Posterior").
+      const group = [e];
+      for (let j = i; same(ex[j], ex[j + 1]); j++) group.push(ex[j + 1]);
+      const label = [...new Set(group.map((g) => g.block).filter(Boolean))].join(' + ');
+      if (label && label !== lastBlock) html += `<div class="block-h">${esc(label)}</div>`;
+      lastBlock = label || null;
+    }
     if (e.ss && !ssPrev && ssNext) html += '<div class="ss-label">🔗 Súper serie: sin descanso entre estos ejercicios</div>';
     html += viewExercise(date, e, e.ss && (ssPrev || ssNext) ? `ss ${ssNext ? 'ss-cont' : ''}` : '');
   });
@@ -471,7 +519,7 @@ function viewExercise(date, ex, extraCls = '') {
     inner = `<div class="ex-body">
       <div class="small muted mb">${prev ? `Última sesión: <b>${esc(fmtDate(prev.date))}</b>` : 'Sin sesión anterior registrada'}</div>
       ${prev && prev.notes ? `<div class="prev-note">📝 ${esc(prev.notes)}</div>` : ''}
-      <div class="set-labels"><span>#</span><span>Peso (kg)</span><span>Limpias 4-2-4</span><span>Forzadas</span></div>
+      <div class="set-labels"><span>#</span><span>Peso (kg)</span><span>Limpias ${esc(cadOf(ex))}</span><span>Forzadas</span></div>
       ${sets.map((s, i) => `<div class="set">
         <div class="ref">${esc(refTxt(prev?.sets[i]))}</div>
         ${(() => { const a = rangeAdvice(ex, prev?.sets[i]); return a ? `<div class="advice ${a[0]}">${esc(a[1])}</div>` : ''; })()}
@@ -479,7 +527,7 @@ function viewExercise(date, ex, extraCls = '') {
           <input inputmode="decimal" autocomplete="off" data-field="set" data-ex="${ex.id}" data-i="${i}" data-k="kg" value="${fmtN(s.kg, 2)}" placeholder="kg">
           <input inputmode="numeric" autocomplete="off" data-field="set" data-ex="${ex.id}" data-i="${i}" data-k="clean" value="${s.clean ?? ''}" placeholder="reps">
           <input inputmode="numeric" autocomplete="off" data-field="set" data-ex="${ex.id}" data-i="${i}" data-k="forced" value="${s.forced ?? ''}" placeholder="reps">
-        </div></div>`).join('')}
+        </div><div class="live" data-live="${ex.id}-${i}">${liveBadge(ex, s.clean)}</div></div>`).join('')}
       <div class="row mb">
         <button class="btn sm grow" data-action="set-add" data-ex="${ex.id}">+ Serie</button>
         <button class="btn sm grow" data-action="set-del" data-ex="${ex.id}" ${n <= 1 ? 'disabled' : ''}>− Serie</button>
@@ -488,7 +536,8 @@ function viewExercise(date, ex, extraCls = '') {
         <textarea data-field="exnote" data-ex="${ex.id}" placeholder="Sensaciones, ajustes de máquina, técnica…">${esc(log?.notes || '')}</textarea></label>
     </div>`;
   }
-  const meta = [ex.reps ? `${esc(ex.reps)} reps` : '', ex.ss ? '<span class="tag ss-tag">SS</span>' : ''].filter(Boolean).join(' ');
+  const meta = [ex.reps ? `Rango: ${esc(fmtRange(ex))} reps` : '', `Cadencia: ${esc(cadOf(ex))}`].join(' | ')
+    + (ex.ss ? ' <span class="tag ss-tag">SS</span>' : '');
   return `<div class="ex ${extraCls}" id="ex-${ex.id}">
     <button class="ex-head" data-action="toggle-ex" data-id="${ex.id}">
       <span class="done-dot ${done ? 'on' : ''}"></span><span class="name">${esc(ex.name)}${meta ? `<span class="ex-meta">${meta}</span>` : ''}</span>
@@ -512,6 +561,7 @@ function viewEditRoutines() {
         <div class="edit-props">
           <input data-field="exprop" data-prop="block" data-rid="${r.id}" data-id="${e.id}" value="${esc(e.block || '')}" placeholder="Bloque (opcional)" aria-label="Bloque">
           <input data-field="exprop" data-prop="reps" data-rid="${r.id}" data-id="${e.id}" value="${esc(e.reps || '')}" placeholder="Reps: 6 a 10" aria-label="Rango de repeticiones">
+          <input data-field="exprop" data-prop="cad" data-rid="${r.id}" data-id="${e.id}" value="${esc(e.cad || '')}" placeholder="Cadencia 4-2-4" aria-label="Cadencia">
           <input data-field="exprop" data-prop="sets" data-rid="${r.id}" data-id="${e.id}" value="${e.sets ?? ''}" inputmode="numeric" placeholder="Series" aria-label="Series por defecto">
           <label class="ss-check"><input type="checkbox" data-field="exprop" data-prop="ss" data-rid="${r.id}" data-id="${e.id}" ${e.ss ? 'checked' : ''}> SS</label>
         </div></div>`).join('')}
@@ -519,7 +569,7 @@ function viewEditRoutines() {
     </div>`).join('')}
     <button class="btn primary block" data-action="radd">+ Nueva rutina</button>
     ${PRESET_ROUTINES.some((p) => !rs.some((r) => r.id === p.id)) ? '<button class="btn block mt" data-action="presets-restore">↺ Restaurar rutinas Heavy Duty</button>' : ''}
-    <p class="small muted mt">Bloque, rango de reps, series por defecto y SS (súper serie) son opcionales.</p></div>`;
+    <p class="small muted mt">Bloque, rango de reps (ej. «6 a 10»), cadencia (por defecto 4-2-4), series y SS (súper serie) son opcionales.</p></div>`;
 }
 
 function viewCardio(date) {
@@ -906,12 +956,12 @@ function exportCsv(kind) {
   const by = (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
   let rows;
   if (kind === 'entrenamiento') {
-    rows = [['Fecha', 'Día del reto', 'Rutina', 'Bloque', 'Ejercicio', 'Rango reps', 'Serie', 'Peso (kg)', 'Reps limpias 4-2-4', 'Reps forzadas', 'Notas']];
+    rows = [['Fecha', 'Día del reto', 'Rutina', 'Bloque', 'Ejercicio', 'Rango reps', 'Serie', 'Peso (kg)', 'Reps limpias 4-2-4', 'Reps forzadas', 'Notas', 'Cadencia']];
     [...state.logs].filter(logHasData).sort(by).forEach((l) => {
       const f = findEx(l.exerciseId);
       l.sets.forEach((s, i) => {
         if (!setHasData(s)) return;
-        rows.push([l.date, challengeDay(l.date), f?.routine.name ?? l.routineName, f?.ex.block ?? '', f?.ex.name ?? l.exName, f?.ex.reps ?? '', i + 1, s.kg, s.clean, s.forced, i === 0 ? l.notes : '']);
+        rows.push([l.date, challengeDay(l.date), f?.routine.name ?? l.routineName, f?.ex.block ?? '', f?.ex.name ?? l.exName, f?.ex.reps ?? '', i + 1, s.kg, s.clean, s.forced, i === 0 ? l.notes : '', f ? cadOf(f.ex) : '']);
       });
     });
   } else if (kind === 'cardio') {
@@ -1101,6 +1151,10 @@ document.addEventListener('input', (e) => {
       if (v != null && v < 0) v = null;
       l.sets[i][el.dataset.k] = v;
       save();
+      if (el.dataset.k === 'clean') {
+        const out = document.querySelector(`[data-live="${CSS.escape(el.dataset.ex + '-' + i)}"]`);
+        if (out) out.innerHTML = liveBadge(findEx(el.dataset.ex)?.ex, v);
+      }
       el.closest('.ex')?.querySelector('.done-dot')?.classList.toggle('on', logHasData(l));
       break;
     }
@@ -1110,7 +1164,7 @@ document.addEventListener('input', (e) => {
       const ex = state.routines.find((x) => x.id === el.dataset.rid)?.exercises.find((x) => x.id === el.dataset.id);
       if (!ex) break;
       const k = el.dataset.prop;
-      if (k === 'ss') ex.ss = el.checked;
+      if (k === 'ss') { ex.ss = el.checked; if (!ex.ss) delete ex.ssg; }
       else if (k === 'sets') { const v = numOrNull(el.value); ex.sets = v && v >= 1 ? Math.min(Math.round(v), 10) : undefined; }
       else ex[k] = el.value.trim() || undefined;
       save();

@@ -255,7 +255,18 @@ dialog h2 { margin: 0 0 12px; font-size: 18px; }
 /* Editor de librería */
 .edit-ex-wrap { border-top: 1px solid var(--line); padding-top: 6px; margin-top: 6px; }
 .edit-ex-wrap .edit-ex { margin-top: 0; }
-.edit-props { display: grid; grid-template-columns: 1.5fr 1fr .7fr auto; gap: 6px; margin: 0 0 6px 12px; align-items: center; }
+.edit-props { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; margin: 0 0 6px 12px; align-items: center; }
 .edit-props input { min-height: 36px; padding: 6px 8px; font-size: 13px; }
 .ss-check { display: flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 700; color: var(--accent); }
 .ss-check input { width: 20px; min-height: 20px; accent-color: var(--accent); }
+
+/* Editor: bloque y rango en la 1.ª fila; cadencia, series y SS en la 2.ª */
+.edit-props > input[data-prop="block"] { grid-column: span 2; }
+/* Aviso en vivo de subida de peso */
+.live:empty { display: none; }
+.live { margin: 4px 0 0 30px; }
+.live-up {
+  display: inline-block; font-size: 12.5px; font-weight: 800; color: #0B1220;
+  background: linear-gradient(90deg, #22C55E, #FACC15); border-radius: 999px; padding: 4px 10px;
+}
+.advice.up { font-weight: 700; }
