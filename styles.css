@@ -270,3 +270,15 @@ dialog h2 { margin: 0 0 12px; font-size: 18px; }
   background: linear-gradient(90deg, #22C55E, #FACC15); border-radius: 999px; padding: 4px 10px;
 }
 .advice.up { font-weight: 700; }
+
+/* Notas bajo la barra de Calorías */
+.bar-note { font-size: 12px; color: var(--muted); margin-top: 5px; }
+.bar-note.cardio-note { color: #F472B6; }
+/* Resumen de cardio en Hoy */
+.cardio-sum li { padding: 6px 0; }
+/* Catálogo: búsqueda y porción */
+.cat-tools { display: flex; gap: 8px; align-items: center; margin: 4px 0 6px; }
+.cat-tools input { flex: 1; min-width: 0; min-height: 40px; padding: 8px 10px; }
+.mult { display: flex; gap: 4px; flex: none; }
+.mult .chip { padding: 6px 10px; min-height: 36px; font-size: 13px; }
+.list li[hidden] { display: none; }

@@ -23,6 +23,9 @@ function fmtN(n, dec = 1) {
   const r = Math.round(n * 10 ** dec) / 10 ** dec;
   return String(r).replace('.', ',');
 }
+/** Texto sin tildes y en minúsculas, para buscar. */
+const normTxt = (t) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+const foodMatches = (f) => !ui.foodQuery || normTxt(f.name).includes(normTxt(ui.foodQuery));
 const kcalOf = (pt, ch, gr) => num(pt) * 4 + num(ch) * 4 + num(gr) * 9;
 
 const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -167,6 +170,8 @@ const ui = {
   open: new Set(),
   nutDate: today(),
   moment: null,
+  foodQuery: '',
+  mult: 1,
 };
 
 /* ============================ Lógica de dominio ============================ */
@@ -348,23 +353,36 @@ function render() {
 }
 
 /* ============================ Componentes ============================ */
-function macroBar(label, val, goal, unit = 'g') {
+/** greenFrom/greenTo: rango (en fracción de la meta) en que la barra se pinta verde. */
+function macroBar(label, val, goal, unit = 'g', extra = '', greenFrom = 0.9, greenTo = 1.1) {
   const pct = goal ? Math.round((val / goal) * 100) : 0;
+  const ratio = goal ? val / goal : 0;
   const rest = goal - val;
-  const cls = !goal ? '' : pct > 110 ? 'over' : pct >= 90 ? 'done' : '';
+  const cls = !goal ? '' : ratio >= greenFrom && ratio <= greenTo ? 'done' : ratio > greenTo ? 'over' : '';
   const restTxt = !goal ? '' : rest >= 0
     ? `<span class="muted">Faltan ${fmtN(rest, 0)} ${unit}</span>`
     : `<span class="warn">Exceso ${fmtN(-rest, 0)} ${unit}</span>`;
   return `<div class="macro">
     <div class="row between"><span><b>${label}</b> ${fmtN(val, 0)} / ${fmtN(goal, 0)} ${unit}</span><span>${restTxt} · <b>${pct}%</b></span></div>
-    <div class="bar ${cls}"><i style="width:${Math.min(pct, 100)}%"></i></div>
+    <div class="bar ${cls}"><i style="width:${Math.min(pct, 100)}%"></i></div>${extra}
   </div>`;
 }
 
+/** Resumen del cardio de una fecha: { min, kcal, items } o null. */
+function cardioOf(date) {
+  const items = state.cardio.filter((c) => c.date === date);
+  if (!items.length) return null;
+  return { items, min: items.reduce((a, c) => a + num(c.minutes), 0), kcal: items.reduce((a, c) => a + num(c.kcal), 0) };
+}
 function macroBars(date) {
   const t = totals(date), g = state.settings.goals;
-  return macroBar('Calorías', t.kcal, num(g.kcal), 'kcal') +
-    macroBar('Proteínas', t.pt, num(g.pt)) +
+  const gk = num(g.kcal);
+  // Misma regla que el calendario: macros "completo" si kcal entre 90–110 % de la meta y proteína ≥ 90 %.
+  let extra = gk ? `<div class="bar-note">Zona verde (90–110%): ${fmtN(Math.round(gk * 0.9), 0)}–${fmtN(Math.round(gk * 1.1), 0)} kcal</div>` : '';
+  const cd = cardioOf(date);
+  if (cd) extra += `<div class="bar-note cardio-note">🏃 Cardio ${date === today() ? 'hoy' : 'este día'}: ${fmtN(cd.min, 0)} min (~${fmtN(cd.kcal, 0)} kcal estimadas) · solo informativo, no cambia tu meta</div>`;
+  return macroBar('Calorías', t.kcal, gk, 'kcal', extra) +
+    macroBar('Proteínas', t.pt, num(g.pt), 'g', '', 0.9, Infinity) +
     macroBar('Carbohidratos', t.ch, num(g.ch)) +
     macroBar('Grasas', t.gr, num(g.gr));
 }
@@ -401,12 +419,16 @@ function viewHoy() {
   const train = `<div class="card"><h2>🏋️ Entrenamiento del día</h2>${r
     ? `<div class="row between mb"><div><b>${esc(r.name)}</b><div class="small muted">${done}/${r.exercises.length} ejercicios registrados</div></div></div>
        <button class="btn primary block" data-action="go-train">Ir a entrenar</button>`
+    : cardioToday.length
+      ? `<p class="ok" style="margin:0 0 6px"><b>✅ Cardio completado hoy</b> <span class="muted">(pesas opcionales)</span></p>
+       <ul class="list cardio-sum">${cardioToday.map((c) => `<li class="small">❤️ ${esc(c.type)} · ${fmtN(c.minutes, 0)} min · ${esc(c.zone)}${num(c.kcal) ? ` · ~${fmtN(c.kcal, 0)} kcal` : ''}</li>`).join('')}</ul>
+       <button class="btn sm block mt" data-action="${state.routines.length ? 'go-pick' : 'go-edit'}">${state.routines.length ? '📋 Elegir rutina de pesas' : 'Crear rutina de pesas'}</button>`
     : state.routines.length
       ? `<p class="muted">Aún no eliges rutina para hoy.</p>
        <button class="btn primary block" data-action="go-pick">📋 Elegir rutina</button>`
       : `<p class="muted">Aún no tienes rutinas. Crea tu librería de rutinas.</p>
        <button class="btn primary block" data-action="go-edit">Crear rutina</button>`}
-    ${cardioToday.length ? `<p class="small muted mt">Cardio hoy: ${cardioToday.map((c) => `${esc(c.type)} ${fmtN(c.minutes, 0)} min`).join(', ')}</p>` : ''}
+    ${r && cardioToday.length ? `<p class="small muted mt">Cardio hoy: ${cardioToday.map((c) => `${esc(c.type)} ${fmtN(c.minutes, 0)} min`).join(', ')}</p>` : ''}
   </div>`;
 
   const nut = `<div class="card"><h2>🍽️ Macros de hoy</h2>${macroBars(d)}
@@ -622,11 +644,16 @@ function viewNutricion() {
   const catalog = `<div class="card"><div class="row between"><h2 style="margin:0">⭐ Catálogo frecuente</h2>
       <button class="btn sm" data-action="food-modal">+ Nuevo</button></div>
     <p class="small muted">Toca <b>+</b> para añadirlo a «<span id="moment-hint">${esc(ui.moment)}</span>».</p>
-    ${state.foods.length ? `<ul class="list">${state.foods.map((f) => `<li>
+    ${state.foods.length ? `<div class="cat-tools">
+      <input type="search" data-field="foodq" value="${esc(ui.foodQuery)}" placeholder="🔍 Buscar alimento…" aria-label="Buscar en el catálogo" autocomplete="off">
+      <div class="mult" role="group" aria-label="Porción">${[0.5, 1, 2].map((m) => `<button class="chip ${ui.mult === m ? 'active' : ''}" data-action="mult" data-m="${m}">${m === 0.5 ? '½' : m}x</button>`).join('')}</div>
+    </div>
+    <ul class="list" id="food-list">${state.foods.map((f) => `<li data-name="${esc(normTxt(f.name))}" ${foodMatches(f) ? '' : 'hidden'}>
       <button class="icon-btn" style="color:var(--accent);font-size:20px" data-action="food-add" data-id="${f.id}" aria-label="Añadir">+</button>
       <div class="grow"><b>${esc(f.name)}</b><div class="small muted">PT ${fmtN(num(f.pt))} · CH ${fmtN(num(f.ch))} · GR ${fmtN(num(f.gr))} · ${fmtN(kcalOf(f.pt, f.ch, f.gr), 0)} kcal</div></div>
       <button class="icon-btn" data-action="food-modal" data-id="${f.id}" aria-label="Editar">✏️</button>
-      <button class="icon-btn danger" data-action="food-del" data-id="${f.id}" aria-label="Eliminar">🗑</button></li>`).join('')}</ul>`
+      <button class="icon-btn danger" data-action="food-del" data-id="${f.id}" aria-label="Eliminar">🗑</button></li>`).join('')}</ul>
+      <p class="empty small" id="food-none" ${state.foods.some(foodMatches) ? 'hidden' : ''}>Sin resultados.</p>`
       : '<p class="empty">Guarda aquí tus alimentos o comidas habituales.</p>'}
   </div>`;
 
@@ -1082,9 +1109,13 @@ const actions = {
   'meal-del': (el) => { state.meals = state.meals.filter((m) => m.id !== el.dataset.id); save(); render(); toast('Eliminado'); },
   'food-add': (el) => {
     const f = state.foods.find((x) => x.id === el.dataset.id);
-    state.meals.push({ id: uid(), date: ui.nutDate, moment: ui.moment, name: f.name, pt: f.pt, ch: f.ch, gr: f.gr });
-    save(); render(); toast(`${f.name} → ${ui.moment}`);
+    const m = ui.mult || 1;
+    const k = (v) => Math.round(num(v) * m * 10) / 10;
+    const name = m === 1 ? f.name : `${f.name} (${m === 0.5 ? '½' : m}x)`;
+    state.meals.push({ id: uid(), date: ui.nutDate, moment: ui.moment, name, pt: k(f.pt), ch: k(f.ch), gr: k(f.gr) });
+    save(); render(); toast(`${name} → ${ui.moment}`);
   },
+  mult: (el) => { ui.mult = +el.dataset.m; $$('.mult .chip').forEach((c) => c.classList.toggle('active', +c.dataset.m === ui.mult)); },
   'food-modal': (el) => foodModal(el.dataset.id),
   'food-del': (el) => {
     const f = state.foods.find((x) => x.id === el.dataset.id);
@@ -1157,6 +1188,14 @@ document.addEventListener('input', (e) => {
         if (out) out.innerHTML = liveBadge(findEx(el.dataset.ex)?.ex, v);
       }
       el.closest('.ex')?.querySelector('.done-dot')?.classList.toggle('on', logHasData(l));
+      break;
+    }
+    case 'foodq': {
+      ui.foodQuery = el.value;
+      const q = normTxt(el.value);
+      let any = false;
+      $$('#food-list li').forEach((li) => { const ok = !q || li.dataset.name.includes(q); li.hidden = !ok; any ||= ok; });
+      const none = $('#food-none'); if (none) none.hidden = any;
       break;
     }
     case 'exnote': ensureLog(ui.trainDate, el.dataset.ex).notes = el.value; save(); break;
