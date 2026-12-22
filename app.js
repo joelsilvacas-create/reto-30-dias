@@ -26,6 +26,25 @@ function fmtN(n, dec = 1) {
 /** Texto sin tildes y en minúsculas, para buscar. */
 const normTxt = (t) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 const foodMatches = (f) => !ui.foodQuery || normTxt(f.name).includes(normTxt(ui.foodQuery));
+/* Factores de porción: "2/3", "1 1/2", "1,5", "0.5" → número (o null si no es válido). */
+const FACTORS = ['1/2', '2/3', '3/4', '1', '1.5', '2'];
+function parseFactor(txt) {
+  const t = String(txt ?? '').trim().replace(/\s*x$/i, '').replace(',', '.');
+  if (!t) return 1;
+  let m = t.match(/^(\d+)\s+(\d+)\s*\/\s*(\d+)$/);            // 1 1/2
+  if (m) return +m[3] ? +m[1] + +m[2] / +m[3] : null;
+  m = t.match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/);   // 2/3
+  if (m) return +m[2] ? +m[1] / +m[2] : null;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
+}
+const validFactor = (f) => f != null && f > 0 && f <= 20;
+/** Etiqueta legible del factor: 0.666… → "2/3", 1.5 → "1,5". */
+function factorLabel(f) {
+  const fr = [[1, 2], [1, 3], [2, 3], [1, 4], [3, 4], [1, 5], [1, 8]].find(([a, b]) => Math.abs(f - a / b) < 0.005);
+  return fr ? `${fr[0]}/${fr[1]}` : fmtN(f, 2);
+}
+const r1 = (v) => Math.round(v * 10) / 10;
 const kcalOf = (pt, ch, gr) => num(pt) * 4 + num(ch) * 4 + num(gr) * 9;
 
 const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -437,7 +456,9 @@ function viewHoy() {
   const weight = `<div class="card"><div class="row between mb"><h2 style="margin:0">⚖️ Cuerpo</h2>
     <button class="btn sm" data-action="weight-modal">+ Medición</button></div>${bodyStats()}</div>`;
 
-  return reto + status + train + nut + weight;
+  const ai = `<div class="card"><h2>🤖 Resumen del día</h2>
+    <p class="small muted">Texto limpio con comidas, macros, fuerza, cardio y peso de hoy, listo para pegar en Gemini u otra IA.</p>${aiButtons(d)}</div>`;
+  return reto + status + train + nut + weight + ai;
 }
 
 /* ============================ Vista: Entrenar ============================ */
@@ -614,6 +635,20 @@ function viewCardio(date) {
 }
 
 /* ============================ Vista: Nutrición ============================ */
+function mealPreview(pt, ch, gr, f) {
+  if (!validFactor(f)) return '<span class="warn">Factor no válido. Usa por ejemplo 1, 2/3, 1,5 o 0.5</span>';
+  const k = (v) => r1(num(v) * f);
+  return `<div class="row between"><span class="muted small">A registrar${f !== 1 ? ` (× ${factorLabel(f)})` : ''}</span>
+    <span class="kcal-live">${fmtN(kcalOf(k(pt), k(ch), k(gr)), 0)} kcal</span></div>
+    <div class="small">PT <b>${fmtN(k(pt))}</b> · CH <b>${fmtN(k(ch))}</b> · GR <b>${fmtN(k(gr))}</b> g</div>`;
+}
+function refreshMealPreview() {
+  const out = $('#m-preview');
+  if (!out) return;
+  const f = parseFactor($('#m-factor').value);
+  out.innerHTML = mealPreview($('#m-pt').value, $('#m-ch').value, $('#m-gr').value, f);
+  $$('.factor-chips .chip').forEach((c) => c.classList.toggle('active', validFactor(f) && Math.abs(parseFactor(c.dataset.f) - f) < 0.005));
+}
 function viewNutricion() {
   const date = ui.nutDate;
   const moments = state.settings.moments;
@@ -624,7 +659,7 @@ function viewNutricion() {
 
   const head = `<div class="card">
     <label class="f">Fecha<input type="date" data-field="nutDate" value="${date}"></label>
-    ${macroBars(date)}</div>`;
+    ${macroBars(date)}${aiButtons(date)}</div>`;
 
   const form = `<div class="card" data-kcalform><h2>➕ Registrar</h2>
     <div class="grid2">
@@ -636,8 +671,14 @@ function viewNutricion() {
       <label class="f">CH (g)<input name="ch" id="m-ch" inputmode="decimal" placeholder="0"></label>
       <label class="f">GR (g)<input name="gr" id="m-gr" inputmode="decimal" placeholder="0"></label>
     </div>
-    <div class="row between mb"><span class="muted">Calorías</span><span class="kcal-live"><span data-kcal-out>0</span> kcal</span></div>
-    <label class="row small mb" style="gap:10px"><input type="checkbox" id="m-save" style="width:22px;min-height:22px"> Guardar también en el catálogo</label>
+    <p class="small muted" style="margin:-2px 0 8px">Ingresa los macros de 1 porción (como en la etiqueta) y elige cuánto comiste.</p>
+    <div class="grid2">
+      <label class="f">Tamaño de porción (opcional)<input id="m-portion" placeholder="Ej. 3 galletas, 100 g"></label>
+      <label class="f">Cantidad consumida / factor<input id="m-factor" inputmode="decimal" value="1" placeholder="1, 2/3, 1,5" autocomplete="off"></label>
+    </div>
+    <div class="chips factor-chips mb">${FACTORS.map((f) => `<button class="chip ${f === '1' ? 'active' : ''}" data-action="factor" data-f="${f}">${f.replace('.', ',')}</button>`).join('')}</div>
+    <div class="preview" id="m-preview">${mealPreview(0, 0, 0, 1)}</div>
+    <label class="row small mb" style="gap:10px"><input type="checkbox" id="m-save" style="width:22px;min-height:22px"> Guardar también en el catálogo (1 porción)</label>
     <button class="btn primary block" data-action="meal-add">Añadir al registro</button>
   </div>`;
 
@@ -646,8 +687,8 @@ function viewNutricion() {
     <p class="small muted">Toca <b>+</b> para añadirlo a «<span id="moment-hint">${esc(ui.moment)}</span>».</p>
     ${state.foods.length ? `<div class="cat-tools">
       <input type="search" data-field="foodq" value="${esc(ui.foodQuery)}" placeholder="🔍 Buscar alimento…" aria-label="Buscar en el catálogo" autocomplete="off">
-      <div class="mult" role="group" aria-label="Porción">${[0.5, 1, 2].map((m) => `<button class="chip ${ui.mult === m ? 'active' : ''}" data-action="mult" data-m="${m}">${m === 0.5 ? '½' : m}x</button>`).join('')}</div>
     </div>
+    <div class="chips mult mb" role="group" aria-label="Porción a añadir"><span class="small muted mult-l">Porción:</span>${FACTORS.map((m) => `<button class="chip ${Math.abs(ui.mult - parseFactor(m)) < 0.005 ? 'active' : ''}" data-action="mult" data-m="${m}">${m.replace('.', ',')}</button>`).join('')}</div>
     <ul class="list" id="food-list">${state.foods.map((f) => `<li data-name="${esc(normTxt(f.name))}" ${foodMatches(f) ? '' : 'hidden'}>
       <button class="icon-btn" style="color:var(--accent);font-size:20px" data-action="food-add" data-id="${f.id}" aria-label="Añadir">+</button>
       <div class="grow"><b>${esc(f.name)}</b><div class="small muted">PT ${fmtN(num(f.pt))} · CH ${fmtN(num(f.ch))} · GR ${fmtN(num(f.gr))} · ${fmtN(kcalOf(f.pt, f.ch, f.gr), 0)} kcal</div></div>
@@ -790,6 +831,102 @@ function drawWeightChart() {
     <text x="${X(last.date)}" y="${Y(last[m]) - 8}" fill="#E2E8F0" font-size="11" font-weight="700" text-anchor="${X(last.date) > W - 50 ? 'end' : 'middle'}">${fmtMetric(m, last[m])}</text></svg>`;
 }
 
+/* ============================ Resumen para IA ============================ */
+/** Resumen del día en Markdown plano, compacto y fácil de leer por una IA. */
+function buildDaySummary(date) {
+  const L = [];
+  const n = challengeDay(date);
+  const d = parseYmd(date);
+  const dateTxt = `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+  L.push(`# Reto 30 Días — ${n != null && n >= 1 && n <= 30 ? `Día ${n}/30 — ` : ''}${dateTxt} (${fmtDate(date, { weekday: 'long' })})`);
+
+  // Nutrición
+  const t = totals(date), g = state.settings.goals;
+  const pct = (v, goal) => (num(goal) ? ` (${Math.round((v / num(goal)) * 100)}%)` : '');
+  const gk = num(g.kcal);
+  L.push('', '## Nutrición');
+  if (gk) {
+    const lo = Math.round(gk * 0.9), hi = Math.round(gk * 1.1);
+    const inZone = t.kcal >= gk * 0.9 && t.kcal <= gk * 1.1;
+    L.push(`- Calorías: ${fmtN(t.kcal, 0)} / ${fmtN(gk, 0)} kcal${pct(t.kcal, gk)} — Zona verde ${lo}–${hi} kcal: ${inZone ? 'dentro ✅' : t.kcal < lo ? 'por debajo' : 'por encima'}`);
+  } else L.push(`- Calorías: ${fmtN(t.kcal, 0)} kcal`);
+  L.push(`- Proteínas: ${fmtN(t.pt)} / ${fmtN(num(g.pt))} g${pct(t.pt, g.pt)}`);
+  L.push(`- Carbohidratos: ${fmtN(t.ch)} / ${fmtN(num(g.ch))} g${pct(t.ch, g.ch)}`);
+  L.push(`- Grasas: ${fmtN(t.gr)} / ${fmtN(num(g.gr))} g${pct(t.gr, g.gr)}`);
+  const st = dayStatus(date);
+  L.push(`- Meta de macros del día: ${st.macros ? 'cumplida' : 'no cumplida'} · Entrenamiento: ${st.train ? 'hecho' : 'pendiente'}`);
+
+  // Comidas
+  const meals = state.meals.filter((m) => m.date === date);
+  L.push('', '## Comidas');
+  if (!meals.length) L.push('- Sin comidas registradas.');
+  const groups = [...new Set([...state.settings.moments, ...meals.map((m) => m.moment)])];
+  for (const gname of groups) {
+    const items = meals.filter((m) => m.moment === gname);
+    if (!items.length) continue;
+    L.push(`### ${gname} (${fmtN(items.reduce((a, m) => a + kcalOf(m.pt, m.ch, m.gr), 0), 0)} kcal)`);
+    items.forEach((m) => L.push(`- ${m.name || gname}: PT ${fmtN(num(m.pt))} · CH ${fmtN(num(m.ch))} · GR ${fmtN(num(m.gr))} · ${fmtN(kcalOf(m.pt, m.ch, m.gr), 0)} kcal`));
+  }
+
+  // Fuerza
+  const logs = state.logs.filter((l) => l.date === date && logHasData(l));
+  L.push('', '## Entrenamiento de fuerza');
+  if (!logs.length) L.push('- Sin registro de fuerza.');
+  else {
+    const r = dayRoutine(date);
+    const order = (l) => { const i = r ? r.exercises.findIndex((e) => e.id === currentId(l.exerciseId)) : -1; return i < 0 ? 999 : i; };
+    L.push(`Rutina: ${r ? r.name : logs[0].routineName || '—'}`);
+    [...logs].sort((a, b) => order(a) - order(b)).forEach((l) => {
+      const ex = findEx(currentId(l.exerciseId))?.ex;
+      const cad = cadOf(ex);
+      const info = [ex?.reps ? `rango ${fmtRange(ex)}` : '', `cadencia ${cad}`].filter(Boolean).join(', ');
+      L.push(`- ${ex?.name || l.exName} (${info})`);
+      l.sets.forEach((s, i) => {
+        if (!setHasData(s)) return;
+        L.push(`  - Serie ${i + 1}: ${s.kg != null ? fmtN(s.kg, 2) + ' kg' : 'sin peso'} × ${s.clean ?? 0} limpias (${cad}) + ${s.forced ?? 0} forzadas`);
+      });
+      if ((l.notes || '').trim()) L.push(`  - Nota: ${l.notes.trim().replace(/\s+/g, ' ')}`);
+    });
+  }
+
+  // Cardio
+  const cardio = state.cardio.filter((c) => c.date === date);
+  L.push('', '## Cardio');
+  if (!cardio.length) L.push('- Sin cardio.');
+  cardio.forEach((c) => L.push(`- ${c.type}: ${fmtN(num(c.minutes), 0)} min · ${c.zone} · ~${fmtN(num(c.kcal), 0)} kcal`));
+
+  // Peso (solo si hay medición ese día)
+  const w = state.weights.find((x) => x.date === date);
+  if (w) {
+    L.push('', '## Peso corporal');
+    const parts = Object.keys(METRICS).filter((m) => w[m] != null).map((m) => {
+      const c = classify(m, w[m]);
+      return `${METRICS[m].label}: ${fmtMetric(m, w[m])}${c ? ` (${c[0]})` : ''}`;
+    });
+    L.push(`- ${parts.join(' · ')}`);
+  }
+  return L.join('\n') + '\n';
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // Alternativa para navegadores sin permiso de portapapeles
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { /* sin soporte */ }
+    ta.remove();
+    return ok;
+  }
+}
+const aiButtons = (date) => `<div class="row ai-row">
+  <button class="btn sm grow" data-action="ai-copy" data-date="${date}">📋 Copiar resumen para IA</button>
+  <button class="btn sm" data-action="ai-download" data-date="${date}" aria-label="Descargar resumen .md">⬇️ .md</button></div>`;
+
 /* ============================ Modal ============================ */
 function openModal(html, onOk) {
   const dlg = $('#modal'), body = $('#modal-body');
@@ -868,6 +1005,7 @@ function dayModal(date) {
     <label class="f">Entrenamiento${sel('train', trainedAuto(date))}</label>
     <label class="f">Meta de macros${sel('macros', macrosAuto(date))}</label>
     <p class="small muted">Registrado: ${fmtN(t.kcal, 0)} kcal · PT ${fmtN(t.pt, 0)} g</p>
+    ${aiButtons(date)}
     ${modalButtons()}`, (b) => {
     const val = (k) => { const v = b.querySelector(`[name=${k}]`).value; return v === 'auto' ? undefined : v === '1'; };
     const rec = { train: val('train'), macros: val('macros') };
@@ -1098,25 +1236,46 @@ const actions = {
   'meal-add': () => {
     const pt = numOrNull($('#m-pt').value) ?? 0, ch = numOrNull($('#m-ch').value) ?? 0, gr = numOrNull($('#m-gr').value) ?? 0;
     if (pt < 0 || ch < 0 || gr < 0 || pt + ch + gr === 0) return toast('Ingresa los gramos de al menos un macro');
-    const name = $('#m-name').value.trim();
-    state.meals.push({ id: uid(), date: ui.nutDate, moment: ui.moment, name, pt, ch, gr });
+    const f = parseFactor($('#m-factor').value);
+    if (!validFactor(f)) return toast('Cantidad consumida no válida (ej. 1, 2/3, 1,5)');
+    const base = $('#m-name').value.trim();
+    const portion = $('#m-portion').value.trim();
+    // Nombre con la porción y el factor, p. ej. "Galletas (2/3 de 3 galletas)"
+    const detail = f !== 1 && portion ? `${factorLabel(f)} de ${portion}` : f !== 1 ? `× ${factorLabel(f)}` : portion;
+    const name = detail ? (base ? `${base} (${detail})` : detail) : base;
+    // Se guardan los valores ya multiplicados (1 decimal): mismo formato que los registros anteriores.
+    state.meals.push({ id: uid(), date: ui.nutDate, moment: ui.moment, name, pt: r1(pt * f), ch: r1(ch * f), gr: r1(gr * f) });
     if ($('#m-save').checked) {
-      if (!name) toast('Para guardarlo en el catálogo, ponle un nombre');
-      else { state.foods.push({ id: uid(), name, pt, ch, gr }); state.foods.sort((a, b) => a.name.localeCompare(b.name, 'es')); }
+      const fname = base ? (portion ? `${base} (${portion})` : base) : portion;
+      if (!fname) toast('Para guardarlo en el catálogo, ponle un nombre');
+      else { state.foods.push({ id: uid(), name: fname, pt, ch, gr }); state.foods.sort((a, b) => a.name.localeCompare(b.name, 'es')); }
     }
     save(); render(); toast(`Añadido a ${ui.moment}`);
   },
+  factor: (el) => { $('#m-factor').value = el.dataset.f.replace('.', ','); refreshMealPreview(); },
   'meal-del': (el) => { state.meals = state.meals.filter((m) => m.id !== el.dataset.id); save(); render(); toast('Eliminado'); },
   'food-add': (el) => {
     const f = state.foods.find((x) => x.id === el.dataset.id);
     const m = ui.mult || 1;
-    const k = (v) => Math.round(num(v) * m * 10) / 10;
-    const name = m === 1 ? f.name : `${f.name} (${m === 0.5 ? '½' : m}x)`;
+    const k = (v) => r1(num(v) * m);
+    const name = m === 1 ? f.name : `${f.name} (× ${factorLabel(m)})`;
     state.meals.push({ id: uid(), date: ui.nutDate, moment: ui.moment, name, pt: k(f.pt), ch: k(f.ch), gr: k(f.gr) });
     save(); render(); toast(`${name} → ${ui.moment}`);
   },
-  mult: (el) => { ui.mult = +el.dataset.m; $$('.mult .chip').forEach((c) => c.classList.toggle('active', +c.dataset.m === ui.mult)); },
+  mult: (el) => { ui.mult = parseFactor(el.dataset.m); $$('.mult .chip').forEach((c) => c.classList.toggle('active', c === el)); },
   'food-modal': (el) => foodModal(el.dataset.id),
+  'ai-copy': async (el) => {
+    const text = buildDaySummary(el.dataset.date);
+    if (await copyText(text)) return toast('✅ Resumen copiado');
+    // Plan B: mostrar el texto seleccionado para copiarlo a mano.
+    if ($('#modal').open) $('#modal').close();
+    openModal(`<h2>Resumen para IA</h2>
+      <p class="small muted">Mantén pulsado el texto y elige «Copiar».</p>
+      <textarea id="ai-text" readonly style="min-height:50vh;font-size:12px">${esc(text)}</textarea>
+      <div class="modal-actions"><button type="button" class="btn primary" data-action="modal-close">Cerrar</button></div>`);
+    setTimeout(() => { const ta = $('#ai-text'); ta?.focus(); ta?.select(); }, 80);
+  },
+  'ai-download': (el) => { download(`reto30-resumen-${el.dataset.date}.md`, buildDaySummary(el.dataset.date), 'text/markdown;charset=utf-8'); toast('Resumen descargado'); },
   'food-del': (el) => {
     const f = state.foods.find((x) => x.id === el.dataset.id);
     if (!confirm(`¿Eliminar «${f.name}» del catálogo?`)) return;
@@ -1164,6 +1323,7 @@ document.addEventListener('click', (e) => {
 document.addEventListener('input', (e) => {
   const el = e.target;
   const form = el.closest('[data-kcalform]');
+  if (['m-pt', 'm-ch', 'm-gr', 'm-factor'].includes(el.id)) refreshMealPreview();
   if (form && ['pt', 'ch', 'gr'].includes(el.name)) {
     const v = (n) => form.querySelector(`[name=${n}]`)?.value;
     const out = form.querySelector('[data-kcal-out]');
