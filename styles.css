@@ -292,3 +292,20 @@ dialog h2 { margin: 0 0 12px; font-size: 18px; }
 .mult-l { flex: none; }
 /* Resumen para IA */
 .ai-row { margin-top: 8px; }
+
+/* Control diario (alcohol / frutos secos) */
+.habits { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 6px 0; }
+.habit { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 10px; font-size: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--card2); cursor: pointer; }
+.habit input { width: 22px; height: 22px; min-height: 22px; flex: none; accent-color: var(--bad); }
+.habit:has(input:checked) { border-color: var(--bad); background: rgba(239, 68, 68, .12); }
+.habit-status { margin: 4px 0 10px; }
+/* Calendario: 3 metas por día */
+.dots { display: inline-flex; align-items: center; gap: 4px; }
+.dots i { width: 8px; height: 8px; border-radius: 50%; border: 1px solid #64748B; flex: none; }
+.dots .g-mac { background: var(--ok); border-color: var(--ok); }
+.dots .g-trn { background: var(--accent); border-color: var(--accent); }
+.dots .g-cln { background: #22D3EE; border-color: #22D3EE; }
+.dots .g-no { background: var(--bad); border-color: var(--bad); border-radius: 2px; }
+/* Retos anteriores */
+.arch { border-top: 1px solid var(--line); padding: 10px 0; }
+.arch summary { cursor: pointer; }

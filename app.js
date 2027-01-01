@@ -84,6 +84,9 @@ function defaults() {
     weights: [],    // [{id, date, kg, fat, muscle, visceral}]  (mediciones corporales)
     checks: {},     // { 'YYYY-MM-DD': { train: bool?, macros: bool? } }  (anulaciones manuales)
     dayRoutine: {}, // { 'YYYY-MM-DD': routineId | null }  (rutina elegida para cada fecha)
+    habits: {},     // { 'YYYY-MM-DD': { alcoholConsumido: bool, frutosSecosConsumido: bool } }  (sin dato = no se consumió)
+    ultimasSesiones: {},        // { exerciseId: registro }  última sesión de cada ejercicio, independiente del reto
+    archivoRetosAnteriores: [], // [{ id, inicio, fin, archivadoEl, metas, logs, cardio, meals, checks, dayRoutine, habits }]
   };
 }
 
@@ -144,6 +147,42 @@ function addPresets(s) {
   return n;
 }
 
+const setHasData = (s) => s && (s.kg != null || s.clean != null || s.forced != null);
+const logHasData = (l) => Array.isArray(l.sets) && l.sets.some(setHasData);
+
+/**
+ * Inicia un reto nuevo en `newStart` sin perder nada:
+ * - Lo registrado ANTES de esa fecha (series, cardio, comidas, marcas) pasa completo a archivoRetosAnteriores.
+ * - La última sesión de cada ejercicio queda en ultimasSesiones, para seguir viéndola como referencia.
+ * - Alimentos, rutinas, metas, mediciones corporales y lo registrado desde newStart no se tocan.
+ */
+function startNewChallenge(s, newStart, controlLimpio = true) {
+  const old = (x) => typeof x.date === 'string' && x.date < newStart;
+  for (const l of s.logs) {
+    if (!old(l) || !logHasData(l)) continue;
+    const u = s.ultimasSesiones[l.exerciseId];
+    if (!u || l.date > u.date) s.ultimasSesiones[l.exerciseId] = JSON.parse(JSON.stringify(l));
+  }
+  const a = { logs: [], cardio: [], meals: [], checks: {}, dayRoutine: {}, habits: {} };
+  for (const k of ['logs', 'cardio', 'meals']) {
+    a[k] = s[k].filter(old);
+    s[k] = s[k].filter((x) => !old(x));
+  }
+  for (const k of ['checks', 'dayRoutine', 'habits']) {
+    for (const d of Object.keys(s[k])) if (d < newStart) { a[k][d] = s[k][d]; delete s[k][d]; }
+  }
+  const dates = [...a.logs, ...a.cardio, ...a.meals].map((x) => x.date)
+    .concat(Object.keys(a.checks), Object.keys(a.dayRoutine), Object.keys(a.habits)).sort();
+  const prev = s.settings.startDate;
+  if (dates.length || (prev && prev < newStart)) {
+    s.archivoRetosAnteriores.push({
+      id: uid(), inicio: prev && prev < newStart ? prev : dates[0], fin: addDays(newStart, -1),
+      archivadoEl: today(), metas: { ...s.settings.goals }, controlLimpio, ...a,
+    });
+  }
+  s.settings.startDate = newStart;
+}
+
 function normalize(raw) {
   const d = defaults();
   const s = Object.assign(d, raw || {});
@@ -169,11 +208,28 @@ function normalize(raw) {
     s.routines = s.routines.filter(isSana);
     s.onlySana = 1;
   }
+  const isObj = (o) => o && typeof o === 'object' && !Array.isArray(o);
+  if (!isObj(s.habits)) s.habits = {};
+  if (!isObj(s.ultimasSesiones)) s.ultimasSesiones = {};
+  if (!Array.isArray(s.archivoRetosAnteriores)) s.archivoRetosAnteriores = [];
+  // Una sola vez: el reto en curso pasa a Día 1 el 01/01/2027 y lo anterior queda archivado.
+  if (!s.reto2027) {
+    const START = '2027-01-01';
+    const used = s.settings.startDate || s.logs.length || s.meals.length || s.cardio.length;
+    if (used && !(s.settings.startDate > START)) startNewChallenge(s, START, false);
+    s.reto2027 = 1;
+  }
   return s;
 }
 
 let state;
-try { state = normalize(JSON.parse(localStorage.getItem(KEY))); } catch { state = normalize(null); }
+const savedRaw = localStorage.getItem(KEY);
+try { state = normalize(JSON.parse(savedRaw)); } catch (e) {
+  // Nunca perder datos: si no se pueden leer, se conserva una copia exacta antes de empezar de cero.
+  console.error('No se pudieron leer los datos guardados', e);
+  try { localStorage.setItem(KEY + '_recuperacion', savedRaw); } catch { /* sin espacio */ }
+  state = normalize(null);
+}
 save();
 
 function save() {
@@ -196,9 +252,6 @@ const ui = {
 /* ============================ Lógica de dominio ============================ */
 const challengeDay = (date = today()) => state.settings.startDate ? diffDays(state.settings.startDate, date) + 1 : null;
 
-const setHasData = (s) => s && (s.kg != null || s.clean != null || s.forced != null);
-const logHasData = (l) => l.sets.some(setHasData);
-
 function findEx(exId) {
   for (const r of state.routines) {
     const ex = r.exercises.find((e) => e.id === exId);
@@ -210,7 +263,7 @@ const findLog = (date, exId) => { const ids = idsOf(exId); return state.logs.fin
 function prevLog(date, exId) {
   let best = null;
   const ids = idsOf(exId);
-  for (const l of state.logs) {
+  for (const l of [...state.logs, ...Object.values(state.ultimasSesiones)]) {
     if (ids.includes(l.exerciseId) && l.date < date && logHasData(l) && (!best || l.date > best.date)) best = l;
   }
   return best;
@@ -279,9 +332,30 @@ function macrosAuto(date) {
   const okP = g.pt ? t.pt >= g.pt * 0.9 : true;
   return okK && okP;
 }
+/** Control diario: sin dato = no se consumió (meta cumplida). */
+function habitsOf(date) {
+  const h = state.habits[date] || {};
+  return { alcohol: h.alcoholConsumido === true, nuts: h.frutosSecosConsumido === true };
+}
+function setHabits(date, alcohol, nuts) {
+  state.habits[date] = { alcoholConsumido: !!alcohol, frutosSecosConsumido: !!nuts };
+}
+const cleanDay = (date) => { const h = habitsOf(date); return !h.alcohol && !h.nuts; };
+/** "cumplida" o "no cumplida (consumí alcohol y frutos secos)" */
+function cleanText(date) {
+  const h = habitsOf(date);
+  const what = [h.alcohol && 'alcohol', h.nuts && 'frutos secos'].filter(Boolean).join(' y ');
+  return what ? `no cumplida (consumí ${what})` : 'cumplida';
+}
+/** Aviso si la fecha pertenece a un reto ya archivado. */
+function archivedNote(date) {
+  return state.archivoRetosAnteriores.some((a) => date >= a.inicio && date <= a.fin)
+    ? '<p class="small warn">📦 Esta fecha es de un reto anterior. Sus registros están guardados en Progreso → Retos anteriores.</p>' : '';
+}
 function dayStatus(date) {
   const o = state.checks[date] || {};
   return {
+    clean: cleanDay(date),
     train: o.train ?? trainedAuto(date),
     macros: o.macros ?? macrosAuto(date),
     manual: o.train != null || o.macros != null,
@@ -299,7 +373,7 @@ function dayRoutine(date) {
 function lastRoutineDate(routineId, date) {
   let best = null;
   const ids = idsOf(routineId);
-  for (const l of state.logs) {
+  for (const l of [...state.logs, ...Object.values(state.ultimasSesiones)]) {
     if (ids.includes(l.routineId) && l.date < date && logHasData(l) && (!best || l.date > best)) best = l.date;
   }
   return best;
@@ -332,9 +406,11 @@ function bodyStats() {
     const l = latestMetric(m);
     let extra = '';
     if (m === 'kg' && l) {
-      const first = [...state.weights].filter((w) => w.kg != null).sort((a, b) => (a.date < b.date ? -1 : 1))[0];
+      // Base: última medición hasta el inicio del reto actual (o la primera que exista).
+      const all = state.weights.filter((w) => w.kg != null).sort((a, b) => (a.date < b.date ? -1 : 1));
+      const first = all.filter((w) => state.settings.startDate && w.date <= state.settings.startDate).pop() || all[0];
       const d = l.v - first.kg;
-      if (first.date !== l.date) extra = `<div class="small ${d <= 0 ? 'ok' : 'warn'}">${d > 0 ? '+' : ''}${fmtN(d)} kg desde el inicio</div>`;
+      if (first.date !== l.date) extra = `<div class="small ${d <= 0 ? 'ok' : 'warn'}">${d > 0 ? '+' : ''}${fmtN(d)} kg desde el inicio del reto</div>`;
     }
     return `<div class="stat"><span class="muted small">${METRICS[m].label}</span>
       <b>${l ? fmtMetric(m, l.v) : '—'}</b>${l ? pill(m, l.v) : ''}${extra}
@@ -430,6 +506,7 @@ function viewHoy() {
   const status = `<div class="card"><h2>Cumplimiento de hoy</h2><div class="stat-grid">
     <div class="stat"><span class="muted small">Entrenamiento</span><b class="${st.train ? 'ok' : 'muted'}">${st.train ? '✅ Hecho' : '— Pendiente'}</b></div>
     <div class="stat"><span class="muted small">Meta de macros</span><b class="${st.macros ? 'ok' : 'muted'}">${st.macros ? '✅ Cumplida' : '— Pendiente'}</b></div>
+    <div class="stat" style="grid-column:1/-1"><span class="muted small">Meta limpia (sin alcohol ni frutos secos)</span><b class="${st.clean ? 'ok' : 'bad'}">${st.clean ? '✅ Cumplida' : '❌ No cumplida'}</b></div>
   </div></div>`;
 
   const r = dayRoutine(d);
@@ -467,7 +544,7 @@ function viewEntrenar() {
   const r = ui.editing ? null : dayRoutine(date);
 
   const header = `<div class="card">
-    <label class="f">Fecha de la sesión<input type="date" data-field="trainDate" value="${date}"></label>
+    <label class="f">Fecha de la sesión<input type="date" data-field="trainDate" value="${date}"></label>${archivedNote(date)}
     ${ui.editing ? '' : `<button class="btn primary block" data-action="pick-modal">${r ? '🔄 Cambiar rutina' : '📋 ELEGIR RUTINA'}</button>`}
     <button class="btn sm block mt" data-action="edit-toggle">${ui.editing ? '✔ Terminar edición' : '📚 Mi librería de rutinas (crear / editar)'}</button>
   </div>`;
@@ -649,6 +726,15 @@ function refreshMealPreview() {
   out.innerHTML = mealPreview($('#m-pt').value, $('#m-ch').value, $('#m-gr').value, f);
   $$('.factor-chips .chip').forEach((c) => c.classList.toggle('active', validFactor(f) && Math.abs(parseFactor(c.dataset.f) - f) < 0.005));
 }
+const habitChecks = (date) => {
+  const h = habitsOf(date);
+  return `<div class="habits">
+    <label class="habit"><input type="checkbox" name="alcohol" data-field="habit" data-date="${date}" ${h.alcohol ? 'checked' : ''}> Consumí alcohol</label>
+    <label class="habit"><input type="checkbox" name="nuts" data-field="habit" data-date="${date}" ${h.nuts ? 'checked' : ''}> Consumí frutos secos</label></div>`;
+};
+const habitStatus = (date) => (cleanDay(date)
+  ? '<span class="ok"><b>✅ Meta limpia cumplida</b></span> <span class="muted">· sin alcohol ni frutos secos</span>'
+  : `<span class="bad"><b>❌ Meta limpia ${esc(cleanText(date))}</b></span>`);
 function viewNutricion() {
   const date = ui.nutDate;
   const moments = state.settings.moments;
@@ -659,7 +745,11 @@ function viewNutricion() {
 
   const head = `<div class="card">
     <label class="f">Fecha<input type="date" data-field="nutDate" value="${date}"></label>
-    ${macroBars(date)}${aiButtons(date)}</div>`;
+    ${archivedNote(date)}${macroBars(date)}
+    <h3>Control diario</h3>
+    ${habitChecks(date)}
+    <p class="small habit-status" id="habit-status">${habitStatus(date)}</p>
+    ${aiButtons(date)}</div>`;
 
   const form = `<div class="card" data-kcalform><h2>➕ Registrar</h2>
     <div class="grid2">
@@ -735,22 +825,39 @@ function viewProgreso() {
       const d = addDays(s.startDate, i);
       const st = dayStatus(d);
       const fut = d > t;
-      if (!fut && st.train && st.macros) full++;
-      const cls = fut ? 'future' : st.train && st.macros ? 'full' : st.train || st.macros ? 'half' : '';
-      cells += `<button class="${cls} ${d === t ? 'today' : ''}" data-action="day-modal" data-date="${d}" aria-label="Día ${i + 1}">
-        <span class="d">${i + 1}</span><span class="m">${fut ? '' : (st.train ? '🏋️' : '·') + (st.macros ? '🍽️' : '·')}</span>
+      const all = st.macros && st.train && st.clean;
+      if (!fut && all) full++;
+      const cls = fut ? 'future' : all ? 'full' : st.train || st.macros ? 'half' : '';
+      const yn = (v) => (v ? 'cumplida' : 'no cumplida');
+      const label = `Día ${i + 1}, ${fmtShort(d)}${fut ? '' : `: macros ${yn(st.macros)}, ejercicio ${st.train ? 'hecho' : 'pendiente'}, meta limpia ${yn(st.clean)}`}`;
+      cells += `<button class="${cls} ${d === t ? 'today' : ''}" data-action="day-modal" data-date="${d}" aria-label="${label}">
+        <span class="d">${i + 1}</span>${fut ? '' : `<span class="dots"><i class="${st.macros ? 'g-mac' : ''}"></i><i class="${st.train ? 'g-trn' : ''}"></i><i class="${st.clean ? 'g-cln' : 'g-no'}"></i></span>`}
         ${st.manual ? '<span class="small muted" style="font-size:9px">manual</span>' : ''}</button>`;
     }
     cal = `<div class="card"><div class="row between"><h2 style="margin:0">📅 Calendario del reto</h2><span class="tag">${full} días completos</span></div>
       <div class="cal mt">${cells}</div>
-      <div class="legend"><span>🏋️ Entreno</span><span>🍽️ Macros</span><span class="ok">■ Completo</span><span class="warn">■ Parcial</span></div>
-      <p class="small muted">Automático: entreno si hay series o cardio registrados; macros si las kcal están entre 90–110 % de la meta y la proteína ≥ 90 %. Toca un día para marcarlo manualmente.</p></div>`;
+      <div class="legend"><span class="dots"><i class="g-mac"></i> 1. Macros</span><span class="dots"><i class="g-trn"></i> 2. Ejercicio</span><span class="dots"><i class="g-cln"></i> 3. Meta limpia</span><span class="dots"><i class="g-no"></i> Consumí alcohol o frutos secos</span><span class="ok">■ Las 3 metas</span><span class="warn">■ Parcial</span></div>
+      <p class="small muted">Automático: ejercicio si hay series o cardio registrados; macros si las kcal están entre 90–110 % de la meta y la proteína ≥ 90 %; meta limpia si no marcaste alcohol ni frutos secos. Toca un día para marcarlo manualmente.</p></div>`;
   }
 
   const reto = `<div class="card"><h2>🏁 Reto de 30 días</h2>
     <label class="f">Fecha de inicio<input type="date" data-field="startDate" value="${s.startDate || ''}"></label>
     ${s.startDate ? `<p class="small muted">Del ${esc(fmtDate(s.startDate, { day: 'numeric', month: 'long' }))} al ${esc(fmtDate(addDays(s.startDate, 29), { day: 'numeric', month: 'long', year: 'numeric' }))}</p>` : '<p class="small muted">Elige la fecha de inicio para ver el calendario.</p>'}
+    <button class="btn block" data-action="new-challenge">🔄 Iniciar nuevo Reto 30 Días</button>
   </div>`;
+
+  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const arch = state.archivoRetosAnteriores;
+  const archive = arch.length ? `<div class="card"><h2>📦 Retos anteriores</h2>
+    <p class="small muted">Guardados aparte del reto actual. También van incluidos en el respaldo JSON.</p>
+    ${[...arch].reverse().map((a) => {
+      const days = new Set([...a.logs.filter(logHasData), ...a.cardio].map((x) => x.date)).size;
+      const btn = (k, l, n) => (n ? `<button class="btn sm" data-action="csv" data-k="${k}" data-arch="${a.id}">${l}</button>` : '');
+      return `<details class="arch"><summary><b>${esc(fmtDate(a.inicio, { day: 'numeric', month: 'short', year: 'numeric' }))} – ${esc(fmtDate(a.fin, { day: 'numeric', month: 'short', year: 'numeric' }))}</b>
+        <span class="small muted" style="display:block">${count(days, 'día con ejercicio', 'días con ejercicio')} · ${count(a.meals.length, 'comida', 'comidas')}</span></summary>
+        <div class="row wrap mt">${btn('entrenamiento', 'CSV Entrenamiento', a.logs.length)}${btn('cardio', 'CSV Cardio', a.cardio.length)}${btn('nutricion', 'CSV Nutrición', a.meals.length)}${btn('control', 'CSV Control limpio', a.controlLimpio)}
+        <button class="btn sm" data-action="arch-json" data-arch="${a.id}">JSON</button></div></details>`;
+    }).join('')}</div>` : '';
 
   const ws = [...state.weights].sort((a, b) => (a.date < b.date ? 1 : -1));
   const weight = `<div class="card"><div class="row between mb"><h2 style="margin:0">⚖️ Peso y composición corporal</h2>
@@ -787,11 +894,12 @@ function viewProgreso() {
       <button class="btn" data-action="csv" data-k="cardio">Cardio</button>
       <button class="btn" data-action="csv" data-k="nutricion">Nutrición</button>
       <button class="btn" data-action="csv" data-k="peso">Peso y composición</button>
+      <button class="btn" data-action="csv" data-k="control">Control limpio</button>
     </div>
     <button class="btn danger block mt" data-action="reset-all">Borrar todos los datos</button>
   </div>`;
 
-  return reto + cal + weight + backup;
+  return reto + cal + weight + archive + backup;
 }
 
 function drawWeightChart() {
@@ -855,6 +963,7 @@ function buildDaySummary(date) {
   L.push(`- Grasas: ${fmtN(t.gr)} / ${fmtN(num(g.gr))} g${pct(t.gr, g.gr)}`);
   const st = dayStatus(date);
   L.push(`- Meta de macros del día: ${st.macros ? 'cumplida' : 'no cumplida'} · Entrenamiento: ${st.train ? 'hecho' : 'pendiente'}`);
+  L.push(`- Control limpio (Sin alcohol / Sin frutos secos): ${cleanText(date)}`);
 
   // Comidas
   const meals = state.meals.filter((m) => m.date === date);
@@ -1004,6 +1113,7 @@ function dayModal(date) {
   openModal(`<h2>Día ${n} · ${esc(fmtDate(date))}</h2>
     <label class="f">Entrenamiento${sel('train', trainedAuto(date))}</label>
     <label class="f">Meta de macros${sel('macros', macrosAuto(date))}</label>
+    <div class="small muted">Control diario</div>${habitChecks(date).replace(/data-field="habit"/g, '')}
     <p class="small muted">Registrado: ${fmtN(t.kcal, 0)} kcal · PT ${fmtN(t.pt, 0)} g</p>
     ${aiButtons(date)}
     ${modalButtons()}`, (b) => {
@@ -1011,9 +1121,28 @@ function dayModal(date) {
     const rec = { train: val('train'), macros: val('macros') };
     if (rec.train === undefined && rec.macros === undefined) delete state.checks[date];
     else state.checks[date] = JSON.parse(JSON.stringify(rec));
+    const al = b.querySelector('[name=alcohol]').checked, nu = b.querySelector('[name=nuts]').checked;
+    if (al || nu || state.habits[date]) setHabits(date, al, nu);
     save(); render();
   });
   void st;
+}
+
+function newChallengeModal() {
+  const cur = state.settings.startDate;
+  openModal(`<h2>Iniciar nuevo Reto 30 Días</h2>
+    <label class="f">Día 1 del nuevo reto<input type="date" name="ns" value="${today()}" max="${today()}"></label>
+    <p class="small"><b>Vuelve a cero:</b> contador de días, calendario y cumplimiento diario.</p>
+    <p class="small"><b>Se conserva:</b> última sesión de cada ejercicio, rutinas, alimentos frecuentes, peso y mediciones, y metas de macros.</p>
+    <p class="small muted">Lo registrado antes de esa fecha pasa a «Retos anteriores». No se borra nada.</p>
+    ${modalButtons('Iniciar reto')}`, (b) => {
+    const ns = b.querySelector('[name=ns]').value;
+    if (!ns || ns > today()) return toast('Elige una fecha hasta hoy');
+    if (cur && ns <= cur) return toast(`El reto actual empezó el ${fmtShort(cur)}: elige una fecha posterior`);
+    startNewChallenge(state, ns);
+    ui.trainDate = ui.nutDate = today(); ui.open.clear();
+    save(); render(); toast(`¡Nuevo reto! Día ${challengeDay()}/30`);
+  });
 }
 
 /* ============================ Temporizador ============================ */
@@ -1118,32 +1247,48 @@ function csvCell(v) {
 }
 const toCsv = (rows) => '﻿' + rows.map((r) => r.map(csvCell).join(';')).join('\r\n');
 
-function exportCsv(kind) {
+/** archId: exporta un reto archivado; sin él, los datos del reto actual. */
+function exportCsv(kind, archId) {
+  const src = archId ? state.archivoRetosAnteriores.find((x) => x.id === archId) : state;
+  const day = (d) => (archId ? diffDays(src.inicio, d) + 1 : challengeDay(d));
   const by = (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
   let rows;
   if (kind === 'entrenamiento') {
     rows = [['Fecha', 'Día del reto', 'Rutina', 'Bloque', 'Ejercicio', 'Rango reps', 'Serie', 'Peso (kg)', 'Reps limpias 4-2-4', 'Reps forzadas', 'Notas', 'Cadencia']];
-    [...state.logs].filter(logHasData).sort(by).forEach((l) => {
+    [...src.logs].filter(logHasData).sort(by).forEach((l) => {
       const f = findEx(l.exerciseId);
       l.sets.forEach((s, i) => {
         if (!setHasData(s)) return;
-        rows.push([l.date, challengeDay(l.date), f?.routine.name ?? l.routineName, f?.ex.block ?? '', f?.ex.name ?? l.exName, f?.ex.reps ?? '', i + 1, s.kg, s.clean, s.forced, i === 0 ? l.notes : '', f ? cadOf(f.ex) : '']);
+        rows.push([l.date, day(l.date), f?.routine.name ?? l.routineName, f?.ex.block ?? '', f?.ex.name ?? l.exName, f?.ex.reps ?? '', i + 1, s.kg, s.clean, s.forced, i === 0 ? l.notes : '', f ? cadOf(f.ex) : '']);
       });
     });
   } else if (kind === 'cardio') {
     rows = [['Fecha', 'Día del reto', 'Actividad', 'Duración (min)', 'Zona', 'Calorías (kcal)']];
-    [...state.cardio].sort(by).forEach((c) => rows.push([c.date, challengeDay(c.date), c.type, c.minutes, c.zone, c.kcal]));
+    [...src.cardio].sort(by).forEach((c) => rows.push([c.date, day(c.date), c.type, c.minutes, c.zone, c.kcal]));
   } else if (kind === 'nutricion') {
     rows = [['Fecha', 'Día del reto', 'Momento', 'Alimento', 'Proteínas (g)', 'Carbohidratos (g)', 'Grasas (g)', 'Calorías (kcal)']];
-    [...state.meals].sort(by).forEach((m) => rows.push([m.date, challengeDay(m.date), m.moment, m.name, num(m.pt), num(m.ch), num(m.gr), kcalOf(m.pt, m.ch, m.gr)]));
+    [...src.meals].sort(by).forEach((m) => rows.push([m.date, day(m.date), m.moment, m.name, num(m.pt), num(m.ch), num(m.gr), kcalOf(m.pt, m.ch, m.gr)]));
+  } else if (kind === 'control') {
+    rows = [['Fecha', 'Día del reto', 'Consumí alcohol', 'Consumí frutos secos', 'Meta limpia']];
+    // Todos los días transcurridos del reto (sin marcar = no se consumió) y cualquier otro día registrado.
+    const start = archId ? src.inicio : state.settings.startDate;
+    const dates = new Set(Object.keys(src.habits));
+    if (start) {
+      const end = [addDays(start, 29), archId ? src.fin : today()].sort()[0];
+      for (let d = start; d <= end; d = addDays(d, 1)) dates.add(d);
+    }
+    [...dates].sort().forEach((d) => {
+      const h = src.habits[d] || {}, al = h.alcoholConsumido === true, nu = h.frutosSecosConsumido === true;
+      rows.push([d, day(d), al ? 'Sí' : 'No', nu ? 'Sí' : 'No', al || nu ? 'No cumplida' : 'Cumplida']);
+    });
   } else {
     rows = [['Fecha', 'Día del reto', 'Peso (kg)', '% Grasa', 'Clasificación grasa', '% Músculo', 'Clasificación músculo', 'Grasa visceral', 'Clasificación visceral']];
     const cl = (m, v) => classify(m, v)?.[0] ?? '';
-    [...state.weights].sort(by).forEach((w) => rows.push([w.date, challengeDay(w.date), w.kg ?? null,
+    [...state.weights].sort(by).forEach((w) => rows.push([w.date, day(w.date), w.kg ?? null,
       w.fat ?? null, cl('fat', w.fat), w.muscle ?? null, cl('muscle', w.muscle), w.visceral ?? null, cl('visceral', w.visceral)]));
   }
   if (rows.length < 2) return toast('No hay datos para exportar');
-  download(`reto30-${kind}-${today()}.csv`, toCsv(rows), 'text/csv;charset=utf-8');
+  download(`reto30-${kind}-${archId ? `${src.inicio}_a_${src.fin}` : today()}.csv`, toCsv(rows), 'text/csv;charset=utf-8');
 }
 
 function exportJson() {
@@ -1296,7 +1441,12 @@ const actions = {
   'weight-del': (el) => { if (!confirm('¿Eliminar esta medición?')) return; state.weights = state.weights.filter((w) => w.id !== el.dataset.id); save(); render(); },
   'export-json': exportJson,
   'import-json': () => $('#file-import').click(),
-  csv: (el) => exportCsv(el.dataset.k),
+  csv: (el) => exportCsv(el.dataset.k, el.dataset.arch),
+  'arch-json': (el) => {
+    const a = state.archivoRetosAnteriores.find((x) => x.id === el.dataset.arch);
+    download(`reto30-archivo-${a.inicio}_a_${a.fin}.json`, JSON.stringify({ app: 'reto30-archivo', ...a }, null, 2), 'application/json');
+  },
+  'new-challenge': newChallengeModal,
   'reset-all': () => {
     if (!confirm('Se borrarán TODOS los datos de este dispositivo (rutinas, registros, catálogo y peso). Esta acción no se puede deshacer. ¿Continuar?')) return;
     if (!confirm('¿Seguro? Te recomendamos exportar un respaldo JSON antes.')) return;
@@ -1385,6 +1535,14 @@ document.addEventListener('change', (e) => {
     case 'trainDate': if (el.value) { pruneLogs(); ui.trainDate = el.value; ui.open.clear(); render(); } break;
     case 'nutDate': if (el.value) { ui.nutDate = el.value; render(); } break;
     case 'startDate': state.settings.startDate = el.value || null; save(); render(); break;
+    case 'habit': {
+      // Sin volver a dibujar la pantalla, para no borrar lo que se esté escribiendo en «Registrar».
+      const box = el.closest('.habits'), d = el.dataset.date;
+      setHabits(d, box.querySelector('[name=alcohol]').checked, box.querySelector('[name=nuts]').checked);
+      save();
+      $('#habit-status').innerHTML = habitStatus(d);
+      break;
+    }
     case 'moment': {
       ui.moment = el.value;
       const hint = $('#moment-hint');
