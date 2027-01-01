@@ -152,7 +152,8 @@ const logHasData = (l) => Array.isArray(l.sets) && l.sets.some(setHasData);
 
 /**
  * Inicia un reto nuevo en `newStart` sin perder nada:
- * - Lo registrado ANTES de esa fecha (series, cardio, comidas, marcas) pasa completo a archivoRetosAnteriores.
+ * - Entrenamientos, cardio y rutina elegida por fecha NUNCA salen del historial: al archivo solo va una copia.
+ * - Comidas, marcas manuales y control diario anteriores a esa fecha pasan a archivoRetosAnteriores.
  * - La última sesión de cada ejercicio queda en ultimasSesiones, para seguir viéndola como referencia.
  * - Alimentos, rutinas, metas, mediciones corporales y lo registrado desde newStart no se tocan.
  */
@@ -164,11 +165,17 @@ function startNewChallenge(s, newStart, controlLimpio = true) {
     if (!u || l.date > u.date) s.ultimasSesiones[l.exerciseId] = JSON.parse(JSON.stringify(l));
   }
   const a = { logs: [], cardio: [], meals: [], checks: {}, dayRoutine: {}, habits: {} };
-  for (const k of ['logs', 'cardio', 'meals']) {
-    a[k] = s[k].filter(old);
-    s[k] = s[k].filter((x) => !old(x));
+  const copy = (x) => JSON.parse(JSON.stringify(x));
+  for (const k of ['logs', 'cardio']) {
+    const done = new Set(s.archivoRetosAnteriores.flatMap((r) => (r[k] || []).map((x) => x.id)));
+    a[k] = copy(s[k].filter((x) => old(x) && !done.has(x.id)));
   }
-  for (const k of ['checks', 'dayRoutine', 'habits']) {
+  for (const d of Object.keys(s.dayRoutine)) {
+    if (d < newStart && !s.archivoRetosAnteriores.some((r) => d in (r.dayRoutine || {}))) a.dayRoutine[d] = s.dayRoutine[d];
+  }
+  a.meals = s.meals.filter(old);
+  s.meals = s.meals.filter((x) => !old(x));
+  for (const k of ['checks', 'habits']) {
     for (const d of Object.keys(s[k])) if (d < newStart) { a[k][d] = s[k][d]; delete s[k][d]; }
   }
   const dates = [...a.logs, ...a.cardio, ...a.meals].map((x) => x.date)
@@ -219,6 +226,17 @@ function normalize(raw) {
     if (used && !(s.settings.startDate > START)) startNewChallenge(s, START, false);
     s.reto2027 = 1;
   }
+  // Una sola vez: la v11 sacó los entrenamientos anteriores del historial; aquí vuelven completos desde el archivo.
+  if (!s.historialRestaurado) {
+    for (const r of s.archivoRetosAnteriores) {
+      for (const k of ['logs', 'cardio']) {
+        const have = new Set(s[k].map((x) => x.id));
+        s[k].push(...JSON.parse(JSON.stringify((r[k] || []).filter((x) => !have.has(x.id)))));
+      }
+      for (const [d, id] of Object.entries(r.dayRoutine || {})) if (!(d in s.dayRoutine)) s.dayRoutine[d] = id;
+    }
+    s.historialRestaurado = 1;
+  }
   return s;
 }
 
@@ -263,8 +281,10 @@ const findLog = (date, exId) => { const ids = idsOf(exId); return state.logs.fin
 function prevLog(date, exId) {
   let best = null;
   const ids = idsOf(exId);
-  for (const l of [...state.logs, ...Object.values(state.ultimasSesiones)]) {
-    if (ids.includes(l.exerciseId) && l.date < date && logHasData(l) && (!best || l.date > best.date)) best = l;
+  // El historial manda; la copia de la última sesión es solo un respaldo.
+  for (const src of [state.logs, Object.values(state.ultimasSesiones)]) {
+    for (const l of src) if (ids.includes(l.exerciseId) && l.date < date && logHasData(l) && (!best || l.date > best.date)) best = l;
+    if (best) break;
   }
   return best;
 }
@@ -350,7 +370,7 @@ function cleanText(date) {
 /** Aviso si la fecha pertenece a un reto ya archivado. */
 function archivedNote(date) {
   return state.archivoRetosAnteriores.some((a) => date >= a.inicio && date <= a.fin)
-    ? '<p class="small warn">📦 Esta fecha es de un reto anterior. Sus registros están guardados en Progreso → Retos anteriores.</p>' : '';
+    ? '<p class="small warn">📦 Esta fecha es de un reto anterior. Sus comidas están guardadas en Progreso → Retos anteriores.</p>' : '';
 }
 function dayStatus(date) {
   const o = state.checks[date] || {};
@@ -373,8 +393,9 @@ function dayRoutine(date) {
 function lastRoutineDate(routineId, date) {
   let best = null;
   const ids = idsOf(routineId);
-  for (const l of [...state.logs, ...Object.values(state.ultimasSesiones)]) {
-    if (ids.includes(l.routineId) && l.date < date && logHasData(l) && (!best || l.date > best)) best = l.date;
+  for (const src of [state.logs, Object.values(state.ultimasSesiones)]) {
+    for (const l of src) if (ids.includes(l.routineId) && l.date < date && logHasData(l) && (!best || l.date > best)) best = l.date;
+    if (best) break;
   }
   return best;
 }
@@ -544,7 +565,7 @@ function viewEntrenar() {
   const r = ui.editing ? null : dayRoutine(date);
 
   const header = `<div class="card">
-    <label class="f">Fecha de la sesión<input type="date" data-field="trainDate" value="${date}"></label>${archivedNote(date)}
+    <label class="f">Fecha de la sesión<input type="date" data-field="trainDate" value="${date}"></label>
     ${ui.editing ? '' : `<button class="btn primary block" data-action="pick-modal">${r ? '🔄 Cambiar rutina' : '📋 ELEGIR RUTINA'}</button>`}
     <button class="btn sm block mt" data-action="edit-toggle">${ui.editing ? '✔ Terminar edición' : '📚 Mi librería de rutinas (crear / editar)'}</button>
   </div>`;
@@ -1133,8 +1154,8 @@ function newChallengeModal() {
   openModal(`<h2>Iniciar nuevo Reto 30 Días</h2>
     <label class="f">Día 1 del nuevo reto<input type="date" name="ns" value="${today()}" max="${today()}"></label>
     <p class="small"><b>Vuelve a cero:</b> contador de días, calendario y cumplimiento diario.</p>
-    <p class="small"><b>Se conserva:</b> última sesión de cada ejercicio, rutinas, alimentos frecuentes, peso y mediciones, y metas de macros.</p>
-    <p class="small muted">Lo registrado antes de esa fecha pasa a «Retos anteriores». No se borra nada.</p>
+    <p class="small"><b>Se conserva:</b> todo el historial de entrenamientos (peso y reps), rutinas, alimentos frecuentes, peso y mediciones, y metas de macros.</p>
+    <p class="small muted">Las comidas y marcas anteriores a esa fecha pasan a «Retos anteriores». No se borra nada.</p>
     ${modalButtons('Iniciar reto')}`, (b) => {
     const ns = b.querySelector('[name=ns]').value;
     if (!ns || ns > today()) return toast('Elige una fecha hasta hoy');
@@ -1250,7 +1271,7 @@ const toCsv = (rows) => '﻿' + rows.map((r) => r.map(csvCell).join(';')).join('
 /** archId: exporta un reto archivado; sin él, los datos del reto actual. */
 function exportCsv(kind, archId) {
   const src = archId ? state.archivoRetosAnteriores.find((x) => x.id === archId) : state;
-  const day = (d) => (archId ? diffDays(src.inicio, d) + 1 : challengeDay(d));
+  const day = (d) => (archId ? diffDays(src.inicio, d) + 1 : challengeDay(d) >= 1 ? challengeDay(d) : null);
   const by = (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
   let rows;
   if (kind === 'entrenamiento') {
