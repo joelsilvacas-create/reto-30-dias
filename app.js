@@ -89,6 +89,8 @@ function defaults() {
     dayRoutine: {}, // { 'YYYY-MM-DD': routineId | null }  (rutina elegida para cada fecha)
     habits: {},     // { 'YYYY-MM-DD': { alcoholConsumido: bool, frutosSecosConsumido: bool } }  (sin dato = no se consumió)
     ultimasSesiones: {},        // { exerciseId: registro }  última sesión de cada ejercicio, independiente del reto
+    ayunoActivo: null,          // { inicio: ISO } | null  (ayuno en curso)
+    ayunos: [],                 // [{ id, inicio: ISO, fin: ISO, minutos, date }]  date = día en que se rompió
     archivoRetosAnteriores: [], // [{ id, inicio, fin, archivadoEl, metas, logs, cardio, meals, checks, dayRoutine, habits }]
   };
 }
@@ -176,7 +178,7 @@ function refreshLastSessions(s) {
 function startNewChallenge(s, newStart, controlLimpio = true) {
   const arch = s.archivoRetosAnteriores;
   const a = {};
-  for (const k of ['logs', 'cardio', 'meals']) {
+  for (const k of ['logs', 'cardio', 'meals', 'ayunos']) {
     const done = new Set(arch.flatMap((r) => (r[k] || []).map((x) => x.id)));
     a[k] = s[k].filter((x) => typeof x.date === 'string' && x.date < newStart && !done.has(x.id));
   }
@@ -203,7 +205,7 @@ function normalize(raw) {
   s.settings = Object.assign(defaults().settings, raw?.settings || {});
   s.settings.goals = Object.assign(defaults().settings.goals, raw?.settings?.goals || {});
   if (!Array.isArray(s.settings.moments) || !s.settings.moments.length) s.settings.moments = [...DEFAULT_MOMENTS];
-  for (const k of ['routines', 'logs', 'cardio', 'meals', 'foods', 'weights']) if (!Array.isArray(s[k])) s[k] = [];
+  for (const k of ['routines', 'logs', 'cardio', 'meals', 'foods', 'weights', 'ayunos']) if (!Array.isArray(s[k])) s[k] = [];
   if (!s.checks || typeof s.checks !== 'object') s.checks = {};
   if (!s.dayRoutine || typeof s.dayRoutine !== 'object') s.dayRoutine = {};
   s.routines.forEach((r) => { if (!Array.isArray(r.exercises)) r.exercises = []; });
@@ -224,6 +226,7 @@ function normalize(raw) {
   }
   const isObj = (o) => o && typeof o === 'object' && !Array.isArray(o);
   if (!isObj(s.habits)) s.habits = {};
+  if (!isObj(s.ayunoActivo) || Number.isNaN(Date.parse(s.ayunoActivo.inicio))) s.ayunoActivo = null;
   if (!isObj(s.ultimasSesiones)) s.ultimasSesiones = {};
   if (!Array.isArray(s.archivoRetosAnteriores)) s.archivoRetosAnteriores = [];
   // Una sola vez: el reto en curso pasa a Día 1 el 01/01/2027 y lo anterior queda archivado.
@@ -381,6 +384,94 @@ function setHabits(date, alcohol, nuts) {
   state.habits[date] = { alcoholConsumido: !!alcohol, frutosSecosConsumido: !!nuts };
 }
 const cleanDay = (date) => { const h = habitsOf(date); return !h.alcohol && !h.nuts; };
+/** Días limpios seguidos del reto actual, contando desde `date` hacia atrás. null = el reto aún no empieza. */
+function cleanStreak(date = today()) {
+  const start = state.settings.startDate;
+  if (!start) return null;
+  let d = [date, today(), addDays(start, DAYS - 1)].sort()[0];
+  if (d < start) return null;
+  let n = 0;
+  while (d >= start && cleanDay(d)) { n++; d = addDays(d, -1); }
+  return n;
+}
+function streakBadge(date) {
+  const n = cleanStreak(date);
+  const txt = n == null ? (state.settings.startDate ? `parte el ${fmtShort(state.settings.startDate)}` : '—') : `${n} ${n === 1 ? 'día' : 'días'}`;
+  return `<div class="streak ${n ? 'on' : n === 0 ? 'zero' : ''}" data-streak="${date}"><span>${n ? '🔥' : n === 0 ? '↺' : '⏳'} Racha limpia: <b>${txt}</b></span>${n == null ? '' : `<span class="small muted">${n}/${DAYS}</span>`}</div>`;
+}
+
+/* ============================ Ayuno intermitente ============================ */
+const fmtDur = (min) => `${Math.floor(min / 60)} h ${min % 60} min`;
+const minutesBetween = (a, b) => Math.max(0, Math.floor((new Date(b) - new Date(a)) / 60000));
+const hhmm = (iso) => { const d = new Date(iso); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const dmhm = (iso) => `${fmtShort(ymd(new Date(iso)))} ${hhmm(iso)}`;
+const fastsOf = (date) => state.ayunos.filter((f) => f.date === date).sort((a, b) => (a.fin < b.fin ? -1 : 1));
+const lastFast = () => state.ayunos.reduce((best, f) => (!best || f.fin > best.fin ? f : best), null);
+const fastElapsed = () => `En ayuno: ${fmtDur(minutesBetween(state.ayunoActivo.inicio, new Date()))}`;
+function fastCard(date) {
+  const act = state.ayunoActivo, last = lastFast(), done = fastsOf(date);
+  const top = act
+    ? `<div class="fast-live" id="fast-live">${fastElapsed()}</div>
+      <p class="small muted">Iniciado el ${fmtShort(ymd(new Date(act.inicio)))} a las ${hhmm(act.inicio)}</p>
+      <button class="btn primary block" data-action="fast-stop">🍽️ Romper ayuno</button>
+      <button class="link-btn" data-action="fast-cancel">Cancelar este ayuno</button>`
+    : '<button class="btn primary block" data-action="fast-start">⏱️ Iniciar ayuno</button>';
+  const list = done.map((f) => `<div class="fast-done"><div class="grow"><b class="ok">✅ ${fmtDur(f.minutos)}</b>
+      <div class="small muted">${dmhm(f.inicio)} → ${dmhm(f.fin)}</div></div>
+      ${!act && f === last ? '<button class="link-btn" data-action="fast-undo">Deshacer</button>' : ''}</div>`).join('');
+  return `<div class="card fast ${act ? 'active' : ''}" id="fast-card"><h2>Ayuno intermitente</h2>${top}${list}</div>`;
+}
+/** Redibuja solo la tarjeta, para no borrar lo que se esté escribiendo en «Registrar». */
+function paintFast() {
+  const c = $('#fast-card');
+  if (c) c.outerHTML = fastCard(ui.nutDate);
+}
+function fastTick() {
+  const el = $('#fast-live');
+  if (el && state.ayunoActivo) el.textContent = fastElapsed();
+}
+let fastTap = 0; // evita que un doble toque inicie y rompa (o rompa e inicie) a la vez
+function fastGuard() {
+  const now = Date.now();
+  if (Math.abs(now - fastTap) < 1500) return false;
+  fastTap = now;
+  return true;
+}
+const fastActions = {
+  'fast-start': () => {
+    if (!fastGuard() || state.ayunoActivo) return;
+    state.ayunoActivo = { inicio: new Date().toISOString() };
+    save(); paintFast(); toast(`Ayuno iniciado a las ${hhmm(state.ayunoActivo.inicio)}`);
+  },
+  'fast-stop': () => {
+    if (!fastGuard() || !state.ayunoActivo) return;
+    const fin = new Date(), { inicio } = state.ayunoActivo;
+    const minutos = minutesBetween(inicio, fin);
+    if (minutos < 1) return toast('Recién iniciado. Si fue un error, usa «Cancelar este ayuno»');
+    const date = ymd(fin);
+    state.ayunos.push({ id: uid(), inicio, fin: fin.toISOString(), minutos, date });
+    state.ayunoActivo = null;
+    save();
+    // El ayuno queda en el día en que se rompe: si se estaba mirando otra fecha, se muestra esa.
+    if (ui.nutDate !== date) { ui.nutDate = date; render(); } else paintFast();
+    toast(`Ayuno completado: ${fmtDur(minutos)}`);
+  },
+  'fast-cancel': () => {
+    if (!state.ayunoActivo || !confirm('¿Cancelar el ayuno en curso? No se guardará en el historial.')) return;
+    state.ayunoActivo = null;
+    save(); paintFast(); toast('Ayuno cancelado');
+  },
+  'fast-undo': () => {
+    const f = lastFast();
+    if (state.ayunoActivo || !f || !confirm(`¿Deshacer? El ayuno de ${fmtDur(f.minutos)} volverá a estar en curso desde el ${dmhm(f.inicio)}.`)) return;
+    state.ayunos = state.ayunos.filter((x) => x !== f);
+    state.ayunoActivo = { inicio: f.inicio };
+    save(); paintFast(); toast('El ayuno sigue en curso');
+  },
+};
+setInterval(fastTick, 10000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) fastTick(); });
+
 /** "cumplida" o "no cumplida (consumí alcohol y frutos secos)" */
 function cleanText(date) {
   const h = habitsOf(date);
@@ -787,6 +878,7 @@ function viewNutricion() {
 
   const head = `<div class="card">
     <label class="f">Fecha<input type="date" data-field="nutDate" value="${date}"></label>
+    ${streakBadge(date)}
     ${macroBars(date)}
     <h3>Control diario</h3>
     ${habitChecks(date)}
@@ -852,7 +944,7 @@ function viewNutricion() {
     <button class="btn primary block" data-action="goals-save">Guardar metas</button>
   </details>`;
 
-  return head + form + log + catalog + goals;
+  return head + fastCard(date) + form + log + catalog + goals;
 }
 
 /* ============================ Vista: Progreso ============================ */
@@ -878,6 +970,7 @@ function viewProgreso() {
         ${st.manual ? '<span class="small muted" style="font-size:9px">manual</span>' : ''}</button>`;
     }
     cal = `<div class="card"><div class="row between"><h2 style="margin:0">📅 Calendario del reto</h2><span class="tag">${t < s.startDate ? `Inicia el ${fmtShort(s.startDate)}` : `${full}/${DAYS} completos`}</span></div>
+      ${streakBadge(t)}
       <div class="cal mt">${cells}</div>
       <div class="legend"><span class="dots"><i class="g-mac"></i> 1. Macros</span><span class="dots"><i class="g-trn"></i> 2. Ejercicio</span><span class="dots"><i class="g-cln"></i> 3. Meta limpia</span><span class="dots"><i class="g-no"></i> Consumí alcohol o frutos secos</span><span class="ok">■ Las 3 metas</span><span class="warn">■ Parcial</span></div>
       <p class="small muted">Automático: ejercicio si hay series o cardio registrados; macros si las kcal están entre 90–110 % de la meta y la proteína ≥ 90 %; meta limpia si no marcaste alcohol ni frutos secos. Toca un día para marcarlo manualmente.</p></div>`;
@@ -898,7 +991,7 @@ function viewProgreso() {
       const btn = (k, l, n) => (n ? `<button class="btn sm" data-action="csv" data-k="${k}" data-arch="${a.id}">${l}</button>` : '');
       return `<details class="arch"><summary><b>${esc(fmtDate(a.inicio, { day: 'numeric', month: 'short', year: 'numeric' }))} – ${esc(fmtDate(a.fin, { day: 'numeric', month: 'short', year: 'numeric' }))}</b>
         <span class="small muted" style="display:block">${count(days, 'día con ejercicio', 'días con ejercicio')} · ${count(a.meals.length, 'comida', 'comidas')}</span></summary>
-        <div class="row wrap mt">${btn('entrenamiento', 'CSV Entrenamiento', a.logs.length)}${btn('cardio', 'CSV Cardio', a.cardio.length)}${btn('nutricion', 'CSV Nutrición', a.meals.length)}${btn('control', 'CSV Control limpio', a.controlLimpio)}
+        <div class="row wrap mt">${btn('entrenamiento', 'CSV Entrenamiento', a.logs.length)}${btn('cardio', 'CSV Cardio', a.cardio.length)}${btn('nutricion', 'CSV Nutrición', a.meals.length)}${btn('control', 'CSV Control limpio', a.controlLimpio)}${btn('ayuno', 'CSV Ayuno', a.ayunos?.length)}
         <button class="btn sm" data-action="arch-json" data-arch="${a.id}">JSON</button></div></details>`;
     }).join('')}</div>` : '';
 
@@ -938,6 +1031,7 @@ function viewProgreso() {
       <button class="btn" data-action="csv" data-k="nutricion">Nutrición</button>
       <button class="btn" data-action="csv" data-k="peso">Peso y composición</button>
       <button class="btn" data-action="csv" data-k="control">Control limpio</button>
+      <button class="btn" data-action="csv" data-k="ayuno">Ayuno</button>
     </div>
     <button class="btn danger block mt" data-action="reset-all">Borrar todos los datos</button>
   </div>`;
@@ -1007,6 +1101,11 @@ function buildDaySummary(date) {
   const st = dayStatus(date);
   L.push(`- Meta de macros del día: ${st.macros ? 'cumplida' : 'no cumplida'} · Entrenamiento: ${st.train ? 'hecho' : 'pendiente'}`);
   L.push(`- Control limpio (Sin alcohol / Sin frutos secos): ${cleanText(date)}`);
+  const streak = cleanStreak(date);
+  L.push(`- Racha limpia (Sin alcohol / Sin frutos secos): ${streak ?? 0} ${streak === 1 ? 'día' : 'días'}${streak == null && state.settings.startDate ? ` (el reto inicia el ${fmtShort(state.settings.startDate)})` : ''}`);
+  for (const f of fastsOf(date)) L.push(`- Ayuno completado: ${fmtDur(f.minutos)} (${dmhm(f.inicio)} → ${dmhm(f.fin)})`);
+  const act = state.ayunoActivo;
+  if (act && date >= ymd(new Date(act.inicio)) && date <= today()) L.push(`- Ayuno en curso desde: ${dmhm(act.inicio)}`);
 
   // Comidas
   const meals = state.meals.filter((m) => m.date === date);
@@ -1312,6 +1411,11 @@ function exportCsv(kind, archId) {
   } else if (kind === 'nutricion') {
     rows = [['Fecha', 'Día del reto', 'Momento', 'Alimento', 'Proteínas (g)', 'Carbohidratos (g)', 'Grasas (g)', 'Calorías (kcal)']];
     [...src.meals].sort(by).forEach((m) => rows.push([m.date, day(m.date), m.moment, m.name, num(m.pt), num(m.ch), num(m.gr), kcalOf(m.pt, m.ch, m.gr)]));
+  } else if (kind === 'ayuno') {
+    rows = [['Fecha', 'Día del reto', 'Inicio', 'Fin', 'Duración', 'Duración (min)', 'Estado']];
+    const full = (iso) => `${ymd(new Date(iso))} ${hhmm(iso)}`;
+    [...(src.ayunos || [])].sort((a, b) => (a.fin < b.fin ? -1 : 1)).forEach((f) => rows.push([f.date, day(f.date), full(f.inicio), full(f.fin), fmtDur(f.minutos), f.minutos, 'Completado']));
+    if (!archId && state.ayunoActivo) rows.push([ymd(new Date(state.ayunoActivo.inicio)), day(ymd(new Date(state.ayunoActivo.inicio))), full(state.ayunoActivo.inicio), '', '', '', 'En curso']);
   } else if (kind === 'control') {
     rows = [['Fecha', 'Día del reto', 'Consumí alcohol', 'Consumí frutos secos', 'Meta limpia']];
     // Todos los días transcurridos del reto (sin marcar = no se consumió) y cualquier otro día registrado.
@@ -1359,6 +1463,7 @@ $('#file-import').addEventListener('change', async (e) => {
 /* ============================ Eventos ============================ */
 const actions = {
   ...timerActions,
+  ...fastActions,
   'modal-close': () => $('#modal').close('cancel'),
   'start-today': () => { state.settings.startDate = today(); save(); render(); toast('¡Reto iniciado! Día 1'); },
   'go-train': () => { ui.trainDate = today(); ui.editing = false; setTab('entrenar'); },
@@ -1585,6 +1690,7 @@ document.addEventListener('change', (e) => {
       setHabits(d, box.querySelector('[name=alcohol]').checked, box.querySelector('[name=nuts]').checked);
       save();
       $('#habit-status').innerHTML = habitStatus(d);
+      $('[data-streak]').outerHTML = streakBadge(d);
       break;
     }
     case 'moment': {
