@@ -1,8 +1,11 @@
-/* Reto 30 Días — PWA 100 % local (localStorage) */
+/* Reto 21 Días — PWA 100 % local (localStorage) */
 'use strict';
 
 /* ============================ Utilidades ============================ */
-const KEY = 'reto30_v1';
+const KEY = 'reto30_v1'; // NO cambiar: es donde están guardados los datos del usuario
+const DAYS = 21;                    // duración del reto
+const RETO_START = '2027-01-03';    // Día 1 del primer reto de 21 días
+const APP_NAME = 'Reto 21 Días';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -147,47 +150,51 @@ function addPresets(s) {
   return n;
 }
 
+/** "Día 5/21"; vacío fuera del reto. */
+const dayLabel = (n, total = DAYS) => (n != null && n >= 1 && n <= total ? `Día ${n}/${total}` : '');
+const fmtFull = (d) => `${fmtShort(d)}/${d.slice(0, 4)}`;
+
 const setHasData = (s) => s && (s.kg != null || s.clean != null || s.forced != null);
 const logHasData = (l) => Array.isArray(l.sets) && l.sets.some(setHasData);
 
 /**
- * Inicia un reto nuevo en `newStart` sin perder nada:
- * - Entrenamientos, cardio y rutina elegida por fecha NUNCA salen del historial: al archivo solo va una copia.
- * - Comidas, marcas manuales y control diario anteriores a esa fecha pasan a archivoRetosAnteriores.
- * - La última sesión de cada ejercicio queda en ultimasSesiones, para seguir viéndola como referencia.
- * - Alimentos, rutinas, metas, mediciones corporales y lo registrado desde newStart no se tocan.
+ * Copia persistente de la última sesión de cada ejercicio, independiente del calendario del reto.
+ * Cada ejercicio pertenece a una sola rutina (ids propios), así que cada rutina conserva lo suyo por separado.
+ */
+function refreshLastSessions(s) {
+  const last = {};
+  for (const l of s.logs) {
+    if (l.exerciseId && logHasData(l) && (!last[l.exerciseId] || l.date > last[l.exerciseId].date)) last[l.exerciseId] = l;
+  }
+  for (const [id, l] of Object.entries(last)) s.ultimasSesiones[id] = JSON.parse(JSON.stringify(l));
+}
+
+/**
+ * Inicia un reto nuevo en `newStart` sin perder nada: NINGÚN registro sale del historial.
+ * Solo cambia la fecha de inicio; en archivoRetosAnteriores queda una copia exportable de lo anterior.
  */
 function startNewChallenge(s, newStart, controlLimpio = true) {
-  const old = (x) => typeof x.date === 'string' && x.date < newStart;
-  for (const l of s.logs) {
-    if (!old(l) || !logHasData(l)) continue;
-    const u = s.ultimasSesiones[l.exerciseId];
-    if (!u || l.date > u.date) s.ultimasSesiones[l.exerciseId] = JSON.parse(JSON.stringify(l));
+  const arch = s.archivoRetosAnteriores;
+  const a = {};
+  for (const k of ['logs', 'cardio', 'meals']) {
+    const done = new Set(arch.flatMap((r) => (r[k] || []).map((x) => x.id)));
+    a[k] = s[k].filter((x) => typeof x.date === 'string' && x.date < newStart && !done.has(x.id));
   }
-  const a = { logs: [], cardio: [], meals: [], checks: {}, dayRoutine: {}, habits: {} };
-  const copy = (x) => JSON.parse(JSON.stringify(x));
-  for (const k of ['logs', 'cardio']) {
-    const done = new Set(s.archivoRetosAnteriores.flatMap((r) => (r[k] || []).map((x) => x.id)));
-    a[k] = copy(s[k].filter((x) => old(x) && !done.has(x.id)));
-  }
-  for (const d of Object.keys(s.dayRoutine)) {
-    if (d < newStart && !s.archivoRetosAnteriores.some((r) => d in (r.dayRoutine || {}))) a.dayRoutine[d] = s.dayRoutine[d];
-  }
-  a.meals = s.meals.filter(old);
-  s.meals = s.meals.filter((x) => !old(x));
-  for (const k of ['checks', 'habits']) {
-    for (const d of Object.keys(s[k])) if (d < newStart) { a[k][d] = s[k][d]; delete s[k][d]; }
+  for (const k of ['checks', 'dayRoutine', 'habits']) {
+    a[k] = Object.fromEntries(Object.entries(s[k]).filter(([d]) => d < newStart && !arch.some((r) => d in (r[k] || {}))));
   }
   const dates = [...a.logs, ...a.cardio, ...a.meals].map((x) => x.date)
-    .concat(Object.keys(a.checks), Object.keys(a.dayRoutine), Object.keys(a.habits)).sort();
+    .concat(Object.keys(a.checks), Object.keys(a.habits)).sort();
   const prev = s.settings.startDate;
   if (dates.length || (prev && prev < newStart)) {
-    s.archivoRetosAnteriores.push({
-      id: uid(), inicio: prev && prev < newStart ? prev : dates[0], fin: addDays(newStart, -1),
-      archivadoEl: today(), metas: { ...s.settings.goals }, controlLimpio, ...a,
-    });
+    arch.push(JSON.parse(JSON.stringify({
+      id: uid(), inicio: prev && prev < newStart ? prev : dates[0], fin: addDays(newStart, -1), dias: s.settings.diasReto || 30,
+      archivadoEl: today(), metas: s.settings.goals, controlLimpio, ...a,
+    })));
   }
   s.settings.startDate = newStart;
+  s.settings.diasReto = DAYS;
+  refreshLastSessions(s);
 }
 
 function normalize(raw) {
@@ -223,7 +230,7 @@ function normalize(raw) {
   if (!s.reto2027) {
     const START = '2027-01-01';
     const used = s.settings.startDate || s.logs.length || s.meals.length || s.cardio.length;
-    if (used && !(s.settings.startDate > START)) startNewChallenge(s, START, false);
+    if (used && !(s.settings.startDate > START)) { startNewChallenge(s, START, false); s.settings.diasReto = 30; }
     s.reto2027 = 1;
   }
   // Una sola vez: la v11 sacó los entrenamientos anteriores del historial; aquí vuelven completos desde el archivo.
@@ -236,6 +243,18 @@ function normalize(raw) {
       for (const [d, id] of Object.entries(r.dayRoutine || {})) if (!(d in s.dayRoutine)) s.dayRoutine[d] = id;
     }
     s.historialRestaurado = 1;
+  }
+  // Una sola vez: Reto 21 Días con Día 1 el 03/01/2027. Las comidas y marcas archivadas vuelven también al historial.
+  if (!s.reto21) {
+    for (const r of s.archivoRetosAnteriores) {
+      const have = new Set(s.meals.map((x) => x.id));
+      s.meals.push(...JSON.parse(JSON.stringify((r.meals || []).filter((x) => !have.has(x.id)))));
+      for (const k of ['checks', 'habits']) for (const [d, v] of Object.entries(r[k] || {})) if (!(d in s[k])) s[k][d] = { ...v };
+    }
+    const cur = s.settings.startDate;
+    if (cur ? cur < RETO_START : today() < addDays(RETO_START, DAYS)) startNewChallenge(s, RETO_START);
+    s.settings.diasReto = DAYS;
+    s.reto21 = 1;
   }
   return s;
 }
@@ -251,6 +270,7 @@ try { state = normalize(JSON.parse(savedRaw)); } catch (e) {
 save();
 
 function save() {
+  refreshLastSessions(state);
   try { localStorage.setItem(KEY, JSON.stringify(state)); }
   catch (e) { toast('⚠️ No se pudo guardar: ' + e.message); }
 }
@@ -367,11 +387,6 @@ function cleanText(date) {
   const what = [h.alcohol && 'alcohol', h.nuts && 'frutos secos'].filter(Boolean).join(' y ');
   return what ? `no cumplida (consumí ${what})` : 'cumplida';
 }
-/** Aviso si la fecha pertenece a un reto ya archivado. */
-function archivedNote(date) {
-  return state.archivoRetosAnteriores.some((a) => date >= a.inicio && date <= a.fin)
-    ? '<p class="small warn">📦 Esta fecha es de un reto anterior. Sus comidas están guardadas en Progreso → Retos anteriores.</p>' : '';
-}
 function dayStatus(date) {
   const o = state.checks[date] || {};
   return {
@@ -459,7 +474,7 @@ function setTab(tab) {
 function render() {
   $('#title').textContent = TITLES[ui.tab];
   const n = challengeDay();
-  $('#badge').textContent = n == null ? '' : n < 1 ? `Inicia en ${1 - n}d` : n > 30 ? '¡30/30!' : `Día ${n}/30`;
+  $('#badge').textContent = n == null ? '' : n < 1 ? `Inicia el ${fmtShort(state.settings.startDate)}` : n > DAYS ? `¡${DAYS}/${DAYS}!` : dayLabel(n);
   const showTimer = ui.tab === 'entrenar';
   $('#timer').classList.toggle('hidden', !showTimer);
   document.body.classList.toggle('with-timer', showTimer);
@@ -510,17 +525,23 @@ function viewHoy() {
   let reto;
   if (n == null) {
     reto = `<div class="card"><h2>🏁 Configura tu reto</h2>
-      <p class="muted">Define la fecha de inicio para activar el contador de 30 días.</p>
+      <p class="muted">Define la fecha de inicio para activar el contador de ${DAYS} días.</p>
       <label class="f">Fecha de inicio<input type="date" data-field="startDate" value="${d}"></label>
       <button class="btn primary block" data-action="start-today">Empezar hoy</button></div>`;
+  } else if (n < 1) {
+    const sd = state.settings.startDate, left = 1 - n;
+    reto = `<div class="card prep"><div class="muted small">${esc(fmtDate(d, { weekday: 'long', day: 'numeric', month: 'long' }))}</div>
+      <h2 class="mt">🚀 Inicia el ${fmtFull(sd)} — ${APP_NAME}</h2>
+      <p>${left === 1 ? '<b>Mañana es tu Día 1.</b>' : `Faltan <b>${left} días</b> para tu Día 1.`} El Día ${DAYS} será el ${fmtFull(addDays(sd, DAYS - 1))}.</p>
+      <p class="small muted">Mientras tanto puedes registrar con normalidad: queda en tu historial, pero no cuenta para el reto.</p></div>`;
   } else {
-    const shown = Math.min(Math.max(n, 0), 30);
-    const msg = n < 1 ? `El reto comienza en ${1 - n} día(s)` : n > 30 ? '¡Reto completado! 🎉' : `${30 - n} días restantes`;
+    const shown = Math.min(n, DAYS);
+    const msg = n > DAYS ? '¡Reto completado! 🎉' : n === DAYS ? 'Último día' : `${DAYS - n} ${DAYS - n === 1 ? 'día restante' : 'días restantes'}`;
     reto = `<div class="card">
-      <div class="row between"><div><div class="muted small">${esc(fmtDate(d, { weekday: 'long', day: 'numeric', month: 'long' }))}</div>
-      <div class="big">Día ${n < 1 ? 0 : Math.min(n, 30)}<span class="muted" style="font-size:18px">/30</span></div></div>
+      <div class="row between"><div><div class="small"><b class="accent-t">${APP_NAME}</b> <span class="muted">· ${esc(fmtDate(d, { weekday: 'long', day: 'numeric', month: 'long' }))}</span></div>
+      <div class="big">Día ${shown}<span class="muted" style="font-size:18px">/${DAYS}</span></div></div>
       <div class="right small muted">${msg}</div></div>
-      <div class="bar mt"><i style="width:${(shown / 30) * 100}%"></i></div></div>`;
+      <div class="bar mt"><i style="width:${(shown / DAYS) * 100}%"></i></div></div>`;
   }
 
   const st = dayStatus(d);
@@ -766,7 +787,7 @@ function viewNutricion() {
 
   const head = `<div class="card">
     <label class="f">Fecha<input type="date" data-field="nutDate" value="${date}"></label>
-    ${archivedNote(date)}${macroBars(date)}
+    ${macroBars(date)}
     <h3>Control diario</h3>
     ${habitChecks(date)}
     <p class="small habit-status" id="habit-status">${habitStatus(date)}</p>
@@ -842,7 +863,7 @@ function viewProgreso() {
   if (s.startDate) {
     let cells = '';
     let full = 0;
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < DAYS; i++) {
       const d = addDays(s.startDate, i);
       const st = dayStatus(d);
       const fut = d > t;
@@ -852,25 +873,26 @@ function viewProgreso() {
       const yn = (v) => (v ? 'cumplida' : 'no cumplida');
       const label = `Día ${i + 1}, ${fmtShort(d)}${fut ? '' : `: macros ${yn(st.macros)}, ejercicio ${st.train ? 'hecho' : 'pendiente'}, meta limpia ${yn(st.clean)}`}`;
       cells += `<button class="${cls} ${d === t ? 'today' : ''}" data-action="day-modal" data-date="${d}" aria-label="${label}">
-        <span class="d">${i + 1}</span>${fut ? '' : `<span class="dots"><i class="${st.macros ? 'g-mac' : ''}"></i><i class="${st.train ? 'g-trn' : ''}"></i><i class="${st.clean ? 'g-cln' : 'g-no'}"></i></span>`}
+        <span class="d">${i + 1}</span><span class="m">${fmtShort(d)}</span><span class="dots">${fut ? '<i></i><i></i><i></i>'
+          : `<i class="${st.macros ? 'g-mac' : ''}"></i><i class="${st.train ? 'g-trn' : ''}"></i><i class="${st.clean ? 'g-cln' : 'g-no'}"></i>`}</span>
         ${st.manual ? '<span class="small muted" style="font-size:9px">manual</span>' : ''}</button>`;
     }
-    cal = `<div class="card"><div class="row between"><h2 style="margin:0">📅 Calendario del reto</h2><span class="tag">${full} días completos</span></div>
+    cal = `<div class="card"><div class="row between"><h2 style="margin:0">📅 Calendario del reto</h2><span class="tag">${t < s.startDate ? `Inicia el ${fmtShort(s.startDate)}` : `${full}/${DAYS} completos`}</span></div>
       <div class="cal mt">${cells}</div>
       <div class="legend"><span class="dots"><i class="g-mac"></i> 1. Macros</span><span class="dots"><i class="g-trn"></i> 2. Ejercicio</span><span class="dots"><i class="g-cln"></i> 3. Meta limpia</span><span class="dots"><i class="g-no"></i> Consumí alcohol o frutos secos</span><span class="ok">■ Las 3 metas</span><span class="warn">■ Parcial</span></div>
       <p class="small muted">Automático: ejercicio si hay series o cardio registrados; macros si las kcal están entre 90–110 % de la meta y la proteína ≥ 90 %; meta limpia si no marcaste alcohol ni frutos secos. Toca un día para marcarlo manualmente.</p></div>`;
   }
 
-  const reto = `<div class="card"><h2>🏁 Reto de 30 días</h2>
+  const reto = `<div class="card"><h2>🏁 ${APP_NAME}</h2>
     <label class="f">Fecha de inicio<input type="date" data-field="startDate" value="${s.startDate || ''}"></label>
-    ${s.startDate ? `<p class="small muted">Del ${esc(fmtDate(s.startDate, { day: 'numeric', month: 'long' }))} al ${esc(fmtDate(addDays(s.startDate, 29), { day: 'numeric', month: 'long', year: 'numeric' }))}</p>` : '<p class="small muted">Elige la fecha de inicio para ver el calendario.</p>'}
-    <button class="btn block" data-action="new-challenge">🔄 Iniciar nuevo Reto 30 Días</button>
+    ${s.startDate ? `<p class="small muted">Del ${esc(fmtDate(s.startDate, { day: 'numeric', month: 'long' }))} al ${esc(fmtDate(addDays(s.startDate, DAYS - 1), { day: 'numeric', month: 'long', year: 'numeric' }))}</p>` : '<p class="small muted">Elige la fecha de inicio para ver el calendario.</p>'}
+    <button class="btn block" data-action="new-challenge">🔄 Iniciar nuevo ${APP_NAME}</button>
   </div>`;
 
   const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
   const arch = state.archivoRetosAnteriores;
   const archive = arch.length ? `<div class="card"><h2>📦 Retos anteriores</h2>
-    <p class="small muted">Guardados aparte del reto actual. También van incluidos en el respaldo JSON.</p>
+    <p class="small muted">Copias de tus ciclos anteriores. También van incluidas en el respaldo JSON.</p>
     ${[...arch].reverse().map((a) => {
       const days = new Set([...a.logs.filter(logHasData), ...a.cardio].map((x) => x.date)).size;
       const btn = (k, l, n) => (n ? `<button class="btn sm" data-action="csv" data-k="${k}" data-arch="${a.id}">${l}</button>` : '');
@@ -931,7 +953,7 @@ function drawWeightChart() {
   if (ws.length < 1) { el.innerHTML = `<p class="empty small">Sin datos de ${meta.label.toLowerCase()} todavía.</p>`; return; }
   const sd = state.settings.startDate;
   let x0 = ws[0].date, x1 = ws[ws.length - 1].date;
-  if (sd) { if (sd < x0) x0 = sd; const e = addDays(sd, 29); if (e > x1) x1 = e; }
+  if (sd) { if (sd < x0) x0 = sd; const e = addDays(sd, DAYS - 1); if (e > x1) x1 = e; }
   const span = Math.max(diffDays(x0, x1), 1);
   const ys = ws.map((w) => w[m]);
   let y0 = Math.min(...ys), y1 = Math.max(...ys);
@@ -967,7 +989,7 @@ function buildDaySummary(date) {
   const n = challengeDay(date);
   const d = parseYmd(date);
   const dateTxt = `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
-  L.push(`# Reto 30 Días — ${n != null && n >= 1 && n <= 30 ? `Día ${n}/30 — ` : ''}${dateTxt} (${fmtDate(date, { weekday: 'long' })})`);
+  L.push(`# ${APP_NAME} — ${dayLabel(n) ? `${dayLabel(n)} — ` : n != null && n < 1 ? `Preparación (inicia el ${fmtFull(state.settings.startDate)}) — ` : ''}${dateTxt} (${fmtDate(date, { weekday: 'long' })})`);
 
   // Nutrición
   const t = totals(date), g = state.settings.goals;
@@ -1131,7 +1153,7 @@ function dayModal(date) {
     <option value="1" ${o[k] === true ? 'selected' : ''}>✅ Cumplido</option>
     <option value="0" ${o[k] === false ? 'selected' : ''}>❌ No cumplido</option></select>`;
   const t = totals(date);
-  openModal(`<h2>Día ${n} · ${esc(fmtDate(date))}</h2>
+  openModal(`<h2>${dayLabel(n) ? `${dayLabel(n)} · ` : ''}${esc(fmtDate(date))}</h2>
     <label class="f">Entrenamiento${sel('train', trainedAuto(date))}</label>
     <label class="f">Meta de macros${sel('macros', macrosAuto(date))}</label>
     <div class="small muted">Control diario</div>${habitChecks(date).replace(/data-field="habit"/g, '')}
@@ -1151,18 +1173,18 @@ function dayModal(date) {
 
 function newChallengeModal() {
   const cur = state.settings.startDate;
-  openModal(`<h2>Iniciar nuevo Reto 30 Días</h2>
+  openModal(`<h2>Iniciar nuevo ${APP_NAME}</h2>
     <label class="f">Día 1 del nuevo reto<input type="date" name="ns" value="${today()}" max="${today()}"></label>
     <p class="small"><b>Vuelve a cero:</b> contador de días, calendario y cumplimiento diario.</p>
     <p class="small"><b>Se conserva:</b> todo el historial de entrenamientos (peso y reps), rutinas, alimentos frecuentes, peso y mediciones, y metas de macros.</p>
-    <p class="small muted">Las comidas y marcas anteriores a esa fecha pasan a «Retos anteriores». No se borra nada.</p>
+    <p class="small muted">No se borra nada: lo anterior sigue en su fecha y queda una copia en «Retos anteriores».</p>
     ${modalButtons('Iniciar reto')}`, (b) => {
     const ns = b.querySelector('[name=ns]').value;
     if (!ns || ns > today()) return toast('Elige una fecha hasta hoy');
-    if (cur && ns <= cur) return toast(`El reto actual empezó el ${fmtShort(cur)}: elige una fecha posterior`);
+    if (cur && ns <= cur) return toast(`El reto actual tiene como Día 1 el ${fmtShort(cur)}: elige una fecha posterior`);
     startNewChallenge(state, ns);
     ui.trainDate = ui.nutDate = today(); ui.open.clear();
-    save(); render(); toast(`¡Nuevo reto! Día ${challengeDay()}/30`);
+    save(); render(); toast(`¡Nuevo reto! ${dayLabel(challengeDay())}`);
   });
 }
 
@@ -1271,7 +1293,8 @@ const toCsv = (rows) => '﻿' + rows.map((r) => r.map(csvCell).join(';')).join('
 /** archId: exporta un reto archivado; sin él, los datos del reto actual. */
 function exportCsv(kind, archId) {
   const src = archId ? state.archivoRetosAnteriores.find((x) => x.id === archId) : state;
-  const day = (d) => (archId ? diffDays(src.inicio, d) + 1 : challengeDay(d) >= 1 ? challengeDay(d) : null);
+  const total = archId ? src.dias || 30 : DAYS;
+  const day = (d) => dayLabel(archId ? diffDays(src.inicio, d) + 1 : challengeDay(d), total);
   const by = (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
   let rows;
   if (kind === 'entrenamiento') {
@@ -1295,7 +1318,7 @@ function exportCsv(kind, archId) {
     const start = archId ? src.inicio : state.settings.startDate;
     const dates = new Set(Object.keys(src.habits));
     if (start) {
-      const end = [addDays(start, 29), archId ? src.fin : today()].sort()[0];
+      const end = [addDays(start, total - 1), archId ? src.fin : today()].sort()[0];
       for (let d = start; d <= end; d = addDays(d, 1)) dates.add(d);
     }
     [...dates].sort().forEach((d) => {
@@ -1309,12 +1332,12 @@ function exportCsv(kind, archId) {
       w.fat ?? null, cl('fat', w.fat), w.muscle ?? null, cl('muscle', w.muscle), w.visceral ?? null, cl('visceral', w.visceral)]));
   }
   if (rows.length < 2) return toast('No hay datos para exportar');
-  download(`reto30-${kind}-${archId ? `${src.inicio}_a_${src.fin}` : today()}.csv`, toCsv(rows), 'text/csv;charset=utf-8');
+  download(`reto21-${kind}-${archId ? `${src.inicio}_a_${src.fin}` : today()}.csv`, toCsv(rows), 'text/csv;charset=utf-8');
 }
 
 function exportJson() {
-  const data = { app: 'reto30', exportedAt: new Date().toISOString(), ...state };
-  download(`reto30-respaldo-${today()}.json`, JSON.stringify(data, null, 2), 'application/json');
+  const data = { app: 'reto21', nombre: APP_NAME, exportedAt: new Date().toISOString(), ...state };
+  download(`reto21-respaldo-${today()}.json`, JSON.stringify(data, null, 2), 'application/json');
   toast('Respaldo exportado');
 }
 
@@ -1324,9 +1347,9 @@ $('#file-import').addEventListener('change', async (e) => {
   if (!file) return;
   try {
     const data = JSON.parse(await file.text());
-    if (!data || typeof data !== 'object' || !Array.isArray(data.routines) || !data.settings) throw new Error('El archivo no es un respaldo válido de Reto 30');
+    if (!data || typeof data !== 'object' || !Array.isArray(data.routines) || !data.settings) throw new Error('El archivo no es un respaldo válido de la app');
     if (!confirm('Importar reemplazará TODOS los datos actuales por los del respaldo. ¿Continuar?')) return;
-    delete data.app; delete data.exportedAt;
+    delete data.app; delete data.nombre; delete data.exportedAt;
     state = normalize(data);
     ui.open.clear(); ui.editing = false;
     save(); render(); toast('Respaldo restaurado ✅');
@@ -1441,7 +1464,7 @@ const actions = {
       <div class="modal-actions"><button type="button" class="btn primary" data-action="modal-close">Cerrar</button></div>`);
     setTimeout(() => { const ta = $('#ai-text'); ta?.focus(); ta?.select(); }, 80);
   },
-  'ai-download': (el) => { download(`reto30-resumen-${el.dataset.date}.md`, buildDaySummary(el.dataset.date), 'text/markdown;charset=utf-8'); toast('Resumen descargado'); },
+  'ai-download': (el) => { download(`reto21-resumen-${el.dataset.date}.md`, buildDaySummary(el.dataset.date), 'text/markdown;charset=utf-8'); toast('Resumen descargado'); },
   'food-del': (el) => {
     const f = state.foods.find((x) => x.id === el.dataset.id);
     if (!confirm(`¿Eliminar «${f.name}» del catálogo?`)) return;
@@ -1465,7 +1488,7 @@ const actions = {
   csv: (el) => exportCsv(el.dataset.k, el.dataset.arch),
   'arch-json': (el) => {
     const a = state.archivoRetosAnteriores.find((x) => x.id === el.dataset.arch);
-    download(`reto30-archivo-${a.inicio}_a_${a.fin}.json`, JSON.stringify({ app: 'reto30-archivo', ...a }, null, 2), 'application/json');
+    download(`reto21-archivo-${a.inicio}_a_${a.fin}.json`, JSON.stringify({ app: 'reto21-archivo', ...a }, null, 2), 'application/json');
   },
   'new-challenge': newChallengeModal,
   'reset-all': () => {
